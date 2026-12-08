@@ -17,11 +17,14 @@ use super::{DayScreen, EventScreen};
 pub struct PeopleScreen;
 impl PeopleScreen {
     /// The creator comes first, marked "created this calendar", with no detail page: there's
-    /// nothing to change or remove. Everyone else follows by username.
+    /// nothing to change or remove. Everyone else follows by username. The header shows this
+    /// user's AIR name as a QR code, for Add Person's New contact on another device.
     pub fn root(calendar: Instance<Calendar>) -> Root {
         Root::custom(Page::watching(
-            (Watch::contract(calendar), Watch::list::<Profile>()),
-            |ctx: &mut Context, _theme: &Theme, (calendar, _): (Instance<Calendar>, Vec<Instance<Profile>>)| {
+            // DEV 6a: remove in 6b (the `Watch::list::<Calendar>()` and `calendars`)
+            (Watch::contract(calendar), Watch::list::<Profile>(), Watch::list::<Calendar>()),
+            |ctx: &mut Context, _theme: &Theme,
+             (calendar, _, calendars): (Instance<Calendar>, Vec<Instance<Profile>>, Vec<Instance<Calendar>>)| {
                 let (creator, members, mine) = {
                     let state = calendar.pending();
                     (state.creator(), state.members().clone(), state.role(ctx.air.me()))
@@ -46,8 +49,37 @@ impl PeopleScreen {
                     };
                     ("Add Person".to_string(), Box::new(add) as Box<dyn FlowBuilder>)
                 });
-                let list = Display::list(None, rows, None);
-                PageType::root("People", vec![], vec![list], None, add, None)
+                let qr_code = |ctx: &mut Context, _theme: &Theme| {
+                    let page = PageType::display_qr_code(
+                        "My AirName", &ctx.air.me().to_string(), "Scan to add me on Coconut.",
+                        ctx.window.is_mobile,
+                    );
+                    Flow::new(vec![Page::Static(Box::new(page))])
+                };
+                let header = Some((Icons::QrCode, Box::new(qr_code) as Box<dyn FlowBuilder>));
+                let mut lists = vec![Display::list(None, rows, None)];
+                // DEV 6a: remove in 6b
+                {
+                    let me = ctx.air.me();
+                    let shared = calendars.into_iter()
+                        .filter(|shared| shared.pending().creator() != me)
+                        .map(|shared| {
+                            let (creator, role, count) = {
+                                let state = shared.pending();
+                                let role = state.role(me).map_or("none", Role::label);
+                                (state.creator(), role, state.event_count())
+                            };
+                            let (avatar, username) = Self::person(ctx, creator);
+                            let subtitle = format!("Your role: {role} · {count} events");
+                            let flow = Some(Self::send_test(shared));
+                            ListItem::avatar(avatar, &username, &subtitle, None, flow)
+                        })
+                        .collect::<Vec<_>>();
+                    if !shared.is_empty() {
+                        lists.push(Display::list(Some("Shared with me (dev)"), shared, None));
+                    }
+                }
+                PageType::root("People", vec![], lists, header, add, None)
             },
         ))
     }
@@ -109,9 +141,17 @@ impl PeopleScreen {
                     let change = Self::change_role(theme, calendar.clone(), name, role);
                     let change = Flow::from_form(change);
                     let remove = Self::remove(calendar.clone(), name, avatar.clone(), &username);
+                    // DEV 6a: remove in 6b. AIR panics if an instance is shared with its own
+                    // identity, so this does nothing for this device's user.
+                    let shared = calendar.clone();
+                    let share = Action::custom(move |ctx: &mut Context, _theme: &Theme| {
+                        if name != ctx.air.me() { shared.share(name); }
+                    });
                     vec![
                         ActionItem::new(Action::flow(change), "Change role", Icons::Edit),
                         ActionItem::new(Action::flow(remove), "Remove", Icons::Delete),
+                        // DEV 6a: remove in 6b
+                        ActionItem::new(share, "Share calendar (dev)", Icons::Send),
                     ]
                 });
                 let items = vec![
@@ -244,6 +284,19 @@ impl PeopleScreen {
         ];
         let bumper = Bumper::double("Remove", remove, "Cancel", Action::None);
         let page = PageType::display("Remove Person", items, None, bumper, Offset::Center);
+        Flow::new(vec![Page::Static(Box::new(page))])
+    }
+
+    // DEV 6a: remove in 6b
+    /// Sends a test event into a calendar shared with this user, whatever their role there, so
+    /// the owner's `apply` decides whether it lands. It stays on the page.
+    fn send_test(mut calendar: Instance<Calendar>) -> Flow {
+        let send = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
+            Calendar::create_event(&mut calendar, crate::Event::share_test());
+        });
+        let items = vec![Display::instructions("Sends an all-day event, \"Share test\", for today.")];
+        let bumper = Bumper::custom("Send test event (dev)", send);
+        let page = PageType::display("Shared calendar (dev)", items, None, bumper, Offset::Center);
         Flow::new(vec![Page::Static(Box::new(page))])
     }
 }

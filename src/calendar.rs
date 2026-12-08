@@ -166,6 +166,28 @@ impl Event {
         })
     }
 
+    // DEV 6a: remove in 6b
+    /// The share harness's test event: "Share test", all day today, Personal, nothing else set.
+    pub fn share_test() -> Event {
+        let today = Timing::today();
+        Event {
+            title: "Share test".to_string(),
+            timing: Timing::AllDay { first_day: today, last_day: today },
+            location: None,
+            info: None,
+            attendees: vec![],
+            link: None,
+            recurrence: None,
+            category: Category::Personal,
+            time_proposals: vec![],
+            private: false,
+            deleted: false,
+            // Placeholders: `apply` sets both from the sender.
+            created_by: Name::orange_me(),
+            last_changed_by: Name::orange_me(),
+        }
+    }
+
     pub fn title(&self) -> &str { &self.title }
     pub fn timing(&self) -> &Timing { &self.timing }
     pub fn location(&self) -> Option<&str> { self.location.as_deref() }
@@ -489,6 +511,10 @@ impl Calendar {
     pub fn event(&self, id: EventId) -> Option<&Event> {
         self.events.get(&id).filter(|event| !event.deleted)
     }
+
+    // DEV 6a: remove in 6b
+    /// How many events aren't deleted.
+    pub fn event_count(&self) -> usize { self.events.values().filter(|event| !event.deleted).count() }
 
     /// Occurrences on `date` in the viewer's time zone `zone`, including every occurrence of a
     /// repeating event that covers it: all-day ones first, then by start.
