@@ -955,6 +955,11 @@ Screens (step 5):
   confirmation (Remove / Cancel). chk's role list always starts on the first
   option, so Change role puts the current role first and marks it, rather
   than leaving Availability selected by default.
+- **Share my AirName (needed, not built yet):** Coconut needs a way for the
+  user to show their own AIR `Name` as a QR code, so another person can scan
+  it from Add Person's "New contact". Today Coconut can only scan or paste a
+  Name; nothing in the app displays or shares the user's own. It's part of
+  step 6 (invites), since people need to find each other to invite.
 - Adding a person records their role on this calendar. Sharing the instance,
   proposing an event, and hiding details from Availability members or private events
   from Editor and Viewer are later steps (6 and 7). The History log (UI: see
@@ -1207,6 +1212,8 @@ change *where* events are sent, not what an `Event` is.
    changed by.
 6. Invites and time proposals, and the Invites tab. A test of
    `Instance::share` between two identities comes first (UI: see 24–29).
+   Also a Share my AirName QR screen, so people can add each other by
+   scanning (see "Share my AirName" in section 3).
 7. Visibility, and the Shared tab (UI: see 30, 31).
 
 ### After 1.0
