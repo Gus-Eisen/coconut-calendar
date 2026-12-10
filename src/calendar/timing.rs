@@ -148,6 +148,12 @@ impl Timing {
         Some((start.with_timezone(&zone).naive_local(), end.with_timezone(&zone).naive_local()))
     }
 
+    /// When it starts as a clock time in `zone`, for sorting; an all-day event at midnight on
+    /// its first day.
+    pub fn starts(&self, zone: Tz) -> NaiveDateTime {
+        self.in_zone(zone).map_or(self.start_date().and_time(NaiveTime::MIN), |(start, _)| start)
+    }
+
     /// Whether any part of the event falls on `date` in `zone`. All-day events ignore `zone`.
     pub fn covers(&self, date: NaiveDate, zone: Tz) -> bool {
         match self {

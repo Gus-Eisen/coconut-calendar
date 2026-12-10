@@ -172,25 +172,9 @@ impl Recurrence {
         Some(last)
     }
 
-    /// Whether the rule picks `date`, ignoring the start and end.
-    fn matches(&self, date: NaiveDate, start: NaiveDate) -> bool {
-        let interval = i64::from(self.interval);
-        match &self.frequency {
-            Frequency::Daily => (date - start).num_days().rem_euclid(interval) == 0,
-            Frequency::Weekly { days } => {
-                days.contains(&date.weekday())
-                    && Self::weeks(start, date).is_some_and(|weeks| weeks.rem_euclid(interval) == 0)
-            }
-            _ => {
-                Self::months(start, date).rem_euclid(self.period()) == 0
-                    && self.in_month(date, start) == Some(date)
-            }
-        }
-    }
-
-    /// The first date after `after` that the rule picks. Jumps over whole periods that can't
-    /// match, so each call takes a few steps, not one per day.
-    fn next(&self, after: NaiveDate, start: NaiveDate) -> Option<NaiveDate> {
+    /// The first date after `after` that the rule picks, ignoring its end. Jumps over whole
+    /// periods that can't match, so each call takes a few steps, not one per day.
+    pub fn next(&self, after: NaiveDate, start: NaiveDate) -> Option<NaiveDate> {
         let interval = i64::from(self.interval);
         match &self.frequency {
             Frequency::Daily => {
@@ -227,6 +211,22 @@ impl Recurrence {
                     months += period;
                 }
                 None
+            }
+        }
+    }
+
+    /// Whether the rule picks `date`, ignoring the start and end.
+    fn matches(&self, date: NaiveDate, start: NaiveDate) -> bool {
+        let interval = i64::from(self.interval);
+        match &self.frequency {
+            Frequency::Daily => (date - start).num_days().rem_euclid(interval) == 0,
+            Frequency::Weekly { days } => {
+                days.contains(&date.weekday())
+                    && Self::weeks(start, date).is_some_and(|weeks| weeks.rem_euclid(interval) == 0)
+            }
+            _ => {
+                Self::months(start, date).rem_euclid(self.period()) == 0
+                    && self.in_month(date, start) == Some(date)
             }
         }
     }

@@ -39,7 +39,7 @@ impl PeopleScreen {
                     let (subtitle, flow) = match name == me {
                         true => (format!("{} · created this calendar", role.label()), None),
                         false => {
-                            (role.label().to_string(), Some(Self::detail(settings.clone(), name)))
+                            (role.on_yours().to_string(), Some(Self::detail(settings.clone(), name)))
                         }
                     };
                     ListItem::avatar(avatar, &username, &subtitle, None, flow)
@@ -51,8 +51,10 @@ impl PeopleScreen {
                 }).collect::<Vec<_>>();
                 shared.sort_by_key(|(_, _, _, username)| username.clone());
                 let shared = shared.into_iter().map(|(owner, role, avatar, username)| {
-                    let shown = Self::shown(settings.pending().calendar_shown(owner));
-                    let subtitle = format!("{} · {shown}", role.label());
+                    let subtitle = match settings.pending().calendar_shown(owner) {
+                        true => role.on_theirs().to_string(),
+                        false => format!("{} · Hidden", role.on_theirs()),
+                    };
                     let flow = Self::shared(settings.clone(), owner, role);
                     ListItem::avatar(avatar, &username, &subtitle, None, Some(flow))
                 }).collect::<Vec<_>>();
@@ -110,8 +112,8 @@ impl PeopleScreen {
         format!("{}...{}", &key[..17], &key[key.len() - 4..])
     }
 
-    /// One person's page: their default role, what it sees and what it can do. If they're
-    /// removed while it's open, it says so.
+    /// One person's page: their default role, what it sees, what it can do and their AIR name.
+    /// If they're removed while it's open, it says so.
     fn detail(settings: Instance<Settings>, name: Name) -> Flow {
         Flow::new(vec![Page::watching(
             (Watch::contract(settings), Watch::list::<Profile>()),
@@ -123,7 +125,7 @@ impl PeopleScreen {
                 let (avatar, username) = Self::person(ctx, &settings, name);
                 let width = ctx.window.area().size.0;
                 let rows = [
-                    ("Role", role.label()), ("Sees", role.visibility().label()),
+                    ("Their role", role.label()), ("Sees", role.visibility().label()),
                     ("Can", role.abilities()),
                 ]
                     .map(|(label, value)| {
@@ -144,6 +146,7 @@ impl PeopleScreen {
                 let items = vec![
                     Display::avatar(avatar, AvatarPurpose::None),
                     Display::table("Access", rows, Some(actions)),
+                    Self::air_name(name),
                     Display::instructions(Self::sharing(role)),
                 ];
                 PageType::display(&username, items, None, Bumper::None, Offset::Start)
@@ -151,8 +154,8 @@ impl PeopleScreen {
         )])
     }
 
-    /// One calendar shared with this user: their `role` on it, and whether its events show in
-    /// the month and day lists. It starts hidden.
+    /// One calendar shared with this user: their `role` on it, whether its events show in the
+    /// month and day lists, and the owner's AIR name. It starts hidden.
     fn shared(settings: Instance<Settings>, owner: Name, role: Role) -> Flow {
         Flow::new(vec![Page::watching(
             (Watch::contract(settings), Watch::list::<Profile>()),
@@ -160,7 +163,7 @@ impl PeopleScreen {
                 let (avatar, username) = Self::person(ctx, &settings, owner);
                 let shown = settings.pending().calendar_shown(owner);
                 let width = ctx.window.area().size.0;
-                let rows = [("Role", role.label()), ("Events", Self::shown(shown))]
+                let rows = [("Your role", role.label()), ("Events", Self::shown(shown))]
                     .map(|(label, value)| {
                         TableItem::new(label, &DayScreen::fit_label(theme, width, value, true))
                     })
@@ -177,11 +180,20 @@ impl PeopleScreen {
                 let items = vec![
                     Display::avatar(avatar, AvatarPurpose::None),
                     Display::table("Calendar", rows, Some(toggle)),
+                    Self::air_name(owner),
                     Display::instructions("Turn it on to see their events in your calendar."),
                 ];
                 PageType::display(&username, items, None, Bumper::None, Offset::Start)
             },
         )])
+    }
+
+    /// `name`'s whole AIR name, so a person page shows who they really are whatever they're
+    /// called here. A tap on Copy copies it, as on chk's own profile page.
+    fn air_name(name: Name) -> Display {
+        let name = name.to_string();
+        let copy = ActionItem::new_with_active(Action::copy(&name), "Copy", "Copied", Icons::Copy);
+        Display::cta("AirName", None, &name, vec![copy])
     }
 
     fn shown(shown: bool) -> &'static str { if shown { "Shown" } else { "Hidden" } }
@@ -229,7 +241,7 @@ impl PeopleScreen {
         let new_contact = Self::new_contact(theme, members, already);
         let new_contact = Action::flow(Flow::from_form(new_contact));
         let new_contact = FormAction::Custom("New contact".into(), None, Icons::Add, new_contact);
-        let search = FormItem::search("Add Person", "Search people", items, Some(vec![new_contact]));
+        let search = FormItem::search("Add Person", "people", items, Some(vec![new_contact]));
         let roles = Role::options().map(|role| (role.label(), role.description())).to_vec();
         let inputs = vec![search, FormItem::enumerator("Role", roles)];
 

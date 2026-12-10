@@ -190,10 +190,10 @@ impl EventRecord {
             EventMessage::RestoreOccurrence { date } => {
                 return self.event.changes(*date).map(Override::actions).unwrap_or_default();
             }
-            EventMessage::AddAttendee { .. } | EventMessage::SetAttendeeRole { .. }
-            | EventMessage::RemoveAttendee { .. } | EventMessage::MarkReplaced { .. } => {
-                Action::Attendee
-            }
+            EventMessage::AddAttendee { .. } | EventMessage::RemoveAttendee { .. }
+            | EventMessage::MarkReplaced { .. } => Action::Attendee,
+            // Only an Owner changes roles.
+            EventMessage::SetAttendeeRole { .. } => Action::Members,
             EventMessage::Respond { .. } => return vec![],
         };
         vec![action]
@@ -334,10 +334,11 @@ impl Contract for EventRecord {
     }
 }
 
-/// The events the month and day views show, read once per page build so each day doesn't
-/// borrow every instance again.
+/// The events the month and day views and Invites show, read once per page build so each day
+/// doesn't borrow every instance again.
 pub struct Agenda {
-    records: Vec<(Instance<EventRecord>, Event)>,
+    /// Each with this user's answer if they're invited to it (`Event::invitation`).
+    records: Vec<(Instance<EventRecord>, Event, Option<Response>)>,
     /// Everyone whose calendar is shared with this user, shown or not, with this user's most
     /// powerful role on its events.
     layers: BTreeMap<Name, Role>,
@@ -389,18 +390,30 @@ impl Agenda {
             .filter(|((_, state), visible)| {
                 *visible && state.event.layer(me).is_none_or(|owner| settings.calendar_shown(owner))
             })
-            .map(|((record, state), _)| (record, state.event))
+            .map(|((record, state), _)| {
+                let response = state.event.invitation(me);
+                (record, state.event, response)
+            })
             .collect();
         Agenda { records, layers }
     }
 
     pub fn layers(&self) -> &BTreeMap<Name, Role> { &self.layers }
 
+    /// The events this user is invited to one by one, with their answer, declined ones too.
+    pub fn invites(&self) -> Vec<(&Instance<EventRecord>, &Event, Response)> {
+        self.records.iter()
+            .filter_map(|(record, event, response)| Some((record, event, (*response)?)))
+            .collect()
+    }
+
     /// Occurrences on `date` in the viewer's time zone `zone`, including every occurrence of a
-    /// repeating event that covers it: all-day ones first, then by start.
+    /// repeating event that covers it: all-day ones first, then by start. Events this user
+    /// declined are left out.
     pub fn on(&self, date: NaiveDate, zone: Tz) -> Vec<Occurrence<'_>> {
         let mut occurrences = self.records.iter()
-            .flat_map(|(record, event)| {
+            .filter(|(.., response)| *response != Some(Response::Declined))
+            .flat_map(|(record, event, _)| {
                 event.covering(date, zone).into_iter().map(move |(original, timing)| {
                     Occurrence { record, event, date: original, timing }
                 })

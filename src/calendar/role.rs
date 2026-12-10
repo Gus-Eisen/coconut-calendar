@@ -43,6 +43,26 @@ impl Role {
         }
     }
 
+    /// The People list's subtitle for someone with this role on this user's calendar.
+    pub fn on_yours(self) -> &'static str {
+        match self {
+            Role::Availability => "Sees your availability",
+            Role::Viewer => "Sees your calendar",
+            Role::Editor => "Can edit your calendar",
+            Role::Owner => "Co-owns your calendar",
+        }
+    }
+
+    /// The People list's subtitle for a calendar shared with this user with this role.
+    pub fn on_theirs(self) -> &'static str {
+        match self {
+            Role::Availability => "You see their availability",
+            Role::Viewer => "You can see their calendar",
+            Role::Editor => "You can edit their calendar",
+            Role::Owner => "You co-own their calendar",
+        }
+    }
+
     pub fn visibility(self) -> Visibility {
         match self {
             Role::Availability => Visibility::FreeBusy,

@@ -53,6 +53,7 @@ impl Attendee {
     pub fn name(&self) -> Name { self.name }
     pub fn role(&self) -> Role { self.role }
     pub fn response(&self) -> Response { self.response }
+    pub fn calendar(&self) -> bool { self.calendar }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -226,8 +227,23 @@ impl Event {
             self.attendees.iter().filter(|attendee| attendee.name == name).peekable();
         entries.peek()?;
         if !entries.all(|attendee| attendee.calendar) { return None; }
+        self.owner()
+    }
+
+    /// The first entry with the Owner role, normally the creator.
+    pub fn owner(&self) -> Option<Name> {
         self.attendees.iter().find(|attendee| attendee.role == Role::Owner)
             .map(|attendee| attendee.name)
+    }
+
+    /// `name`'s answer, if they're invited to this one event: on the role list, but not as an
+    /// Owner and not through a shared calendar. `Respond` sets every entry, so the first is it.
+    pub fn invitation(&self, name: Name) -> Option<Response> {
+        let mut entries =
+            self.attendees.iter().filter(|attendee| attendee.name == name).peekable();
+        let response = entries.peek()?.response;
+        entries.all(|attendee| attendee.role != Role::Owner && !attendee.calendar)
+            .then_some(response)
     }
 
     /// Everyone with the Owner role.
@@ -255,11 +271,7 @@ impl Event {
     /// Whether every occurrence has ended at `now`. A repeating event with no end never is. An
     /// all-day event ends with its last day in the device's time zone.
     pub fn is_over(&self, now: DateTime<Utc>) -> bool {
-        let today = now.with_timezone(&Timing::device_zone()).date_naive();
-        let ended = |timing: &Timing| match *timing {
-            Timing::AllDay { last_day, .. } => last_day < today,
-            Timing::Timed { .. } => timing.instants().is_some_and(|(_, end)| end < now),
-        };
+        let ended = |timing: &Timing| Self::ended(timing, now);
         let start = self.timing.start_date();
         let Some(recurrence) = &self.recurrence else { return ended(&self.timing) };
         let Some(last) = recurrence.last(start) else { return false };
@@ -269,6 +281,39 @@ impl Event {
             Exception::Cancelled => None,
         });
         self.timing.moved_to(last).is_some_and(|timing| ended(&timing)) && moved.all(ended)
+    }
+
+    /// The occurrence that starts first among those not ended at `now`, with its original
+    /// date, or `None` if none is left.
+    pub fn upcoming(&self, now: DateTime<Utc>) -> Option<(NaiveDate, Timing)> {
+        let zone = Timing::device_zone();
+        let unended = |date: &NaiveDate| {
+            self.occurrence(*date).is_some_and(|timing| !Self::ended(&timing, now))
+        };
+        let start = self.timing.start_date();
+        let Some(recurrence) = &self.recurrence else {
+            return Some((start, self.timing)).filter(|(date, _)| unended(date));
+        };
+        let last = recurrence.last(start);
+        // An occurrence at its series time that starts before `from` has ended: it lasts `days`
+        // days, and zones differ by up to 26 hours. Dates only grow and exceptions are few, so
+        // the search stops at the first future occurrence the rule picks.
+        let from = now.with_timezone(&zone).date_naive()
+            .checked_sub_days(Days::new(self.timing.days() + 2))?.max(start);
+        let first = recurrence.next(from.pred_opt()?, start);
+        let series = std::iter::successors(first, |date| recurrence.next(*date, start))
+            .take_while(|date| last.is_none_or(|last| *date <= last))
+            .find(unended);
+        // Moved occurrences can be anywhere, so each is checked on its own.
+        let moved = recurrence.exceptions().iter()
+            .filter(|(_, exception)| {
+                matches!(exception, Exception::Changed(changes) if changes.timing().is_some())
+            })
+            .map(|(date, _)| *date)
+            .filter(unended);
+        series.into_iter().chain(moved)
+            .filter_map(|date| Some((date, self.occurrence(date)?)))
+            .min_by_key(|(_, timing)| timing.starts(zone))
     }
 
     pub fn optional(input: &str) -> Option<String> {
@@ -377,6 +422,17 @@ impl Event {
     /// `dropped` for a whole-series Change time, whose rule follows the new start.
     pub fn dropped_by_timing(&self, timing: &Timing) -> usize {
         self.dropped(timing, self.retimed(timing).as_ref())
+    }
+
+    /// Whether `timing` has ended at `now`. An all-day one ends with its last day in the
+    /// device's time zone.
+    fn ended(timing: &Timing, now: DateTime<Utc>) -> bool {
+        match *timing {
+            Timing::AllDay { last_day, .. } => {
+                last_day < now.with_timezone(&Timing::device_zone()).date_naive()
+            }
+            Timing::Timed { .. } => timing.instants().is_some_and(|(_, end)| end < now),
+        }
     }
 
     /// The repeat rule once the series' timing becomes `timing` (see `Recurrence::moved`).

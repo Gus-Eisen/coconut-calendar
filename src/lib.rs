@@ -25,9 +25,11 @@ impl prism::Application for CoconutCalendar {
 impl App for CoconutCalendar {
     fn roots(&self, ctx: &mut Context, theme: &Theme) -> Vec<RootInfo> {
         let settings = Settings::open(ctx);
-        let (home, people) = (MonthScreen::root(settings.clone()), PeopleScreen::root(settings));
+        let home = MonthScreen::root(settings.clone());
+        let (invites, people) = (InvitesScreen::root(settings.clone()), PeopleScreen::root(settings));
         vec![
             RootInfo::icon(ctx, theme, Icons::Home, "Home", home),
+            RootInfo::icon(ctx, theme, Icons::Messages, "Invites", invites),
             RootInfo::icon(ctx, theme, Icons::Group, "People", people),
         ]
     }

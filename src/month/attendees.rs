@@ -6,7 +6,7 @@ use chk::{
 };
 use ramp::prism::air::{Instance, Name};
 
-use crate::{Event, EventMessage, EventRecord, Role, Settings};
+use crate::{Event, EventMessage, EventRecord, Response, Role, Settings};
 
 use super::{EventScreen, PeopleScreen};
 
@@ -15,9 +15,10 @@ use super::{EventScreen, PeopleScreen};
 /// to remove them.
 pub struct AttendeesScreen;
 impl AttendeesScreen {
-    /// The Owner comes first, marked "Owner"; everyone else follows by username, with their
-    /// answer as the subtitle. chk pops the page a second bumper button opens, so removing is a
-    /// tap on the person's row instead of a bumper button.
+    /// The Owner comes first, marked "Owner"; everyone else follows with their answer as the
+    /// subtitle: Accepted, Tentative, Pending ("Shared calendar" for someone from the Owner's
+    /// People-tab defaults), then Declined, each by username. chk pops the page a second bumper
+    /// button opens, so removing is a tap on the person's row instead of a bumper button.
     pub fn flow(record: Instance<EventRecord>, settings: &Instance<Settings>) -> Flow {
         let settings = settings.clone();
         Flow::new(vec![Page::watching(
@@ -38,7 +39,14 @@ impl AttendeesScreen {
                     (*attendee, avatar, username)
                 }).collect::<Vec<_>>();
                 people.sort_by_key(|(attendee, _, username)| {
-                    (attendee.role() != Role::Owner, username.clone())
+                    let rank = match (attendee.role(), attendee.response()) {
+                        (Role::Owner, _) => 0,
+                        (_, Response::Accepted) => 1,
+                        (_, Response::Tentative) => 2,
+                        (_, Response::Pending) => 3,
+                        (_, Response::Declined) => 4,
+                    };
+                    (rank, username.clone())
                 });
                 let manage = event.allows(ctx.air.me(), &[crate::Action::Attendee]);
                 let rows = people.into_iter().map(|(attendee, avatar, username)| {
@@ -49,7 +57,12 @@ impl AttendeesScreen {
                             let confirm = manage.then(|| {
                                 Self::confirm(record.clone(), name, avatar.clone(), &username)
                             });
-                            (attendee.response().label(), confirm)
+                            // People-tab defaults get the calendar, not an invite to answer.
+                            let subtitle = match (attendee.calendar(), attendee.response()) {
+                                (true, Response::Pending) => "Shared calendar",
+                                (_, response) => response.label(),
+                            };
+                            (subtitle, confirm)
                         }
                     };
                     ListItem::avatar(avatar, &username, subtitle, None, confirm)
@@ -62,7 +75,7 @@ impl AttendeesScreen {
                 if manage { items.push(Display::instructions("Tap someone to remove them.")); }
                 let bumper = match manage && !event.private() {
                     true => {
-                        let invite = Self::invite(ctx, theme, record.clone(), &event);
+                        let invite = Self::invite(ctx, theme, record.clone(), &event, &settings);
                         Bumper::custom("Invite people", Action::flow(Flow::from_form(invite)))
                     }
                     false => Bumper::None,
@@ -75,14 +88,20 @@ impl AttendeesScreen {
     /// Invite people: pick people this device knows (or a new contact). Each joins as a Viewer:
     /// the event is shared with them, then added to its role list. People already on it, and
     /// this user, aren't offered, and are skipped on submit.
-    fn invite(ctx: &mut Context, theme: &Theme, mut record: Instance<EventRecord>, event: &Event) -> Form {
+    fn invite(
+        ctx: &mut Context, theme: &Theme, mut record: Instance<EventRecord>, event: &Event,
+        settings: &Instance<Settings>,
+    ) -> Form {
         let me = ctx.air.me();
         let attending = event.attendees().iter().map(|attendee| attendee.name())
             .chain([me]).collect::<Vec<_>>();
         let mut known = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
-            let profile = profile.pending();
-            let name = profile.name.filter(|name| !attending.contains(name))?;
-            Some((name, profile.avatar.clone(), profile.username.clone(), profile.name()))
+            let (name, key) = {
+                let profile = profile.pending();
+                (profile.name.filter(|name| !attending.contains(name))?, profile.name())
+            };
+            let (avatar, username) = PeopleScreen::person(ctx, settings, name);
+            Some((name, avatar, username, key))
         }).collect::<Vec<_>>();
         known.sort_by_key(|(name, ..)| *name);
         known.dedup_by_key(|(name, ..)| *name);
@@ -94,7 +113,7 @@ impl AttendeesScreen {
         let new_contact = Action::flow(Flow::from_form(new_contact));
         let new_contact = FormAction::Custom("New contact".into(), None, Icons::Add, new_contact);
         let actions = Some(vec![new_contact]);
-        let search = FormItem::search("Invite People", "Search people", items, actions);
+        let search = FormItem::search("Invite People", "people", items, actions);
 
         let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
             let [State::Search(names)] = states.as_slice() else { return FormComplete::None };

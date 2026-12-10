@@ -6,7 +6,9 @@ use chrono::NaiveDate;
 use chrono_tz::Tz;
 use ramp::prism::air::Instance;
 
-use crate::{Category, Event, EventMessage, EventRecord, Exception, Override, Settings, Timing};
+use crate::{
+    Category, Event, EventMessage, EventRecord, Exception, Override, Response, Settings, Timing,
+};
 
 use super::{DayScreen, PeopleScreen};
 use super::attendees::AttendeesScreen;
@@ -54,27 +56,41 @@ impl EventScreen {
                 let me = ctx.air.me();
                 let edit = header_edit.clone();
                 let actions = Self::actions(ctx, theme, &record, &settings, date, &series, edit);
+                // An invitee sees who invited them (the Owner) and their own answer.
+                let invitation = series.invitation(me);
+                let invited = invitation.map(|response| {
+                    let from = series.owner()
+                        .map(|owner| PeopleScreen::person(ctx, &settings, owner).1)
+                        .unwrap_or_default();
+                    [("From", from), ("Your answer", response.label().to_string())]
+                });
                 let people = [
                     ("Created by", series.created_by()),
                     ("Last changed by", series.last_changed_by()),
                 ]
-                    .map(|(label, name)| {
-                        let (_, username) = PeopleScreen::person(ctx, &settings, name);
-                        TableItem::new(label, &DayScreen::fit_label(theme, width, &username, true))
-                    });
+                    .map(|(label, name)| (label, PeopleScreen::person(ctx, &settings, name).1));
                 let rows = Self::rows(&series, &event, date, changed, theme, width).into_iter()
-                    .chain(people).collect();
+                    .chain(invited.into_iter().flatten().chain(people).map(|(label, value)| {
+                        TableItem::new(label, &DayScreen::fit_label(theme, width, &value, true))
+                    }))
+                    .collect();
                 let table = Display::table("Event", rows, Some(actions));
                 let changed_line = changed.then(|| {
                     Display::instructions("This occurrence was changed.")
                 });
+                let invited_line = (invitation == Some(Response::Pending))
+                    .then(|| Display::instructions("You're invited."));
+                // Answers cover the whole series until per-occurrence answers (step 6e).
+                let series_line = (invitation.is_some() && series.recurrence().is_some())
+                    .then(|| Display::instructions("Applies to every occurrence."));
                 let header = Box::new(move |_ctx: &mut Context, _theme: &Theme| {
                     header_edit.clone()
                 }) as Box<dyn FlowBuilder>;
                 let editable = series.allows(me, &Self::details());
                 PageType::display(
                     event.title(),
-                    changed_line.into_iter().chain([table]).collect(),
+                    [changed_line, invited_line, Some(table), series_line].into_iter().flatten()
+                        .collect(),
                     editable.then_some((Icons::Edit, header)),
                     Bumper::None,
                     Offset::Start,
@@ -171,7 +187,9 @@ impl EventScreen {
     /// The detail page's buttons, each only if this user's role on the event allows what
     /// it sends, as `EventRecord::apply` checks. `edit` is the Edit details flow, shared with
     /// the header icon; Restore shows only when this occurrence was changed. Attendees always
-    /// shows: everyone on an event can read its list.
+    /// shows: everyone on an event can read its list. An invitee (`Event::invitation`) gets
+    /// Accept, Tentative and Decline, which answer for the whole event and stay on this page;
+    /// picking their current answer sends nothing.
     fn actions(
         ctx: &Context, theme: &Theme, record: &Instance<EventRecord>, settings: &Instance<Settings>,
         date: NaiveDate, series: &Event, edit: Flow,
@@ -194,7 +212,20 @@ impl EventScreen {
             restoring.send(EventMessage::RestoreOccurrence { date });
         });
         let restorable = series.changes(date).is_some_and(|changes| can(&changes.actions()));
+        let invitation = series.invitation(me);
+        let respond = |response: Response| {
+            let mut responding = record.clone();
+            Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
+                if invitation != Some(response) {
+                    responding.send(EventMessage::Respond { response });
+                }
+            })
+        };
+        let invited = invitation.is_some();
         [
+            (invited, respond(Response::Accepted), "Accept", Icons::Checkmark),
+            (invited, respond(Response::Tentative), "Tentative", Icons::Info),
+            (invited, respond(Response::Declined), "Decline", Icons::Close),
             (can(&Self::details()), Action::flow(edit), "Edit details", Icons::Edit),
             (can(&[crate::Action::Time]), time, "Change time", Icons::Edit),
             (can(&[crate::Action::Recurrence]), Action::flow(repeat), "Change repeat", Icons::Edit),
