@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// What a person on a calendar may do, and how much of it they see. Least powerful first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// What a person on an event may do, and how much of it they see. Least powerful first, so
+/// the derived order ranks them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Role {
     Availability,
     Viewer,
@@ -81,7 +82,7 @@ impl Visibility {
     }
 }
 
-/// What a message does, for the role check in `Calendar::apply`. Not chk's UI `Action`.
+/// What a message does, for the role check in `EventRecord::apply`. Not chk's UI `Action`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Create,

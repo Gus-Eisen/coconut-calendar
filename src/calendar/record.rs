@@ -1,0 +1,437 @@
+use chk::Context;
+use chk::profiles::Profile;
+use chrono::{NaiveDate, Utc};
+use chrono_tz::Tz;
+use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
+use serde::{Deserialize, Serialize};
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    Action, Attendee, Category, Event, EventId, Exception, Override, Recurrence, Response, Role,
+    Settings, Timing,
+};
+
+/// The first state of one event's instance. `id` is random, and AIR hashes the init into the
+/// location, so every `EventInit` makes a new instance.
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
+pub struct EventInit {
+    id: EventId,
+    event: Box<Event>,
+    /// Set on a re-key: the event this instance takes over from.
+    replaces: Option<EventId>,
+}
+
+/// Postcard encodes variants by position: only append new variants, never insert or reorder.
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
+pub enum EventMessage {
+    /// Marks the whole event deleted; this is also how it's cancelled.
+    Delete,
+    SetTitle { title: String },
+    SetTiming { timing: Timing },
+    SetLocation { location: Option<String> },
+    SetInfo { info: Option<String> },
+    SetLink { link: Option<String> },
+    SetCategory { category: Category },
+    SetPrivate { private: bool },
+    /// `None` stops the event repeating.
+    SetRecurrence { recurrence: Option<Recurrence> },
+    /// Cancels one occurrence for good, identified by its original date `date`.
+    CancelOccurrence { date: NaiveDate },
+    /// Replaces the occurrence's changes with `changes`.
+    ChangeOccurrence { date: NaiveDate, changes: Override },
+    /// Removes the occurrence's changes, so it matches the series again.
+    RestoreOccurrence { date: NaiveDate },
+    AddAttendee { name: Name, role: Role },
+    SetAttendeeRole { name: Name, role: Role },
+    RemoveAttendee { name: Name },
+    /// The sender's own answer to the whole event.
+    Respond { response: Response },
+    /// The event moved to the instance whose `EventId` is `by`; this one takes no more changes.
+    MarkReplaced { by: EventId },
+}
+
+/// One event in its own AIR instance, shared with everyone on its role list. Deleting only
+/// marks it; AIR never erases data.
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
+pub struct EventRecord {
+    /// From `EventInit`; `replaces` and `replaced_by` refer to events by it.
+    id: EventId,
+    event: Event,
+    /// Who made this instance (the signer of its `Init`). Used to show where an event came
+    /// from and for the contacts-only filter, never for permissions.
+    created_on: Name,
+    replaces: Option<EventId>,
+    replaced_by: Option<EventId>,
+}
+
+impl EventRecord {
+    /// Makes a new event this user owns. Everyone in the People tab's defaults who may see it
+    /// is on it with their default role, and it's shared with them.
+    pub fn create(ctx: &mut Context, settings: &Instance<Settings>, event: Event) -> Instance<EventRecord> {
+        let me = ctx.air.me();
+        let owner =
+            Attendee { name: me, role: Role::Owner, response: Response::Accepted, calendar: false };
+        let defaults = settings.pending().defaults().clone();
+        let invited = defaults.into_iter()
+            .filter(|(name, role)| *name != me && event.visible_to(*role))
+            .map(|(name, role)| {
+                Attendee { name, role, response: Response::Pending, calendar: true }
+            });
+        let attendees = [owner].into_iter().chain(invited).collect();
+        Self::open(ctx, Event { attendees, ..event }, None).1
+    }
+
+    /// Takes `name` off the event. If the event is over, it just drops them. Otherwise it
+    /// moves to a new instance they don't hold: a copy without them, with the rest of the role
+    /// list unchanged, shared with everyone left; then the old one is marked replaced (by the
+    /// new `EventId` only, never its location). An Owner can't be removed, and nothing happens
+    /// unless this user may manage attendees, so no instance is made that `apply` would ignore.
+    pub fn remove_attendee(ctx: &mut Context, record: &mut Instance<EventRecord>, name: Name) {
+        let (old, event) = {
+            let state = record.pending();
+            if state.replaced_by.is_some() || state.event.deleted { return; }
+            (state.id, state.event.clone())
+        };
+        let manager = event.allows(ctx.air.me(), &[Action::Attendee]);
+        if !manager || event.role(name).is_none_or(|role| role == Role::Owner) { return; }
+        if event.is_over(Utc::now()) {
+            record.send(EventMessage::RemoveAttendee { name });
+            return;
+        }
+        let attendees = event.attendees.iter().copied()
+            .filter(|attendee| attendee.name != name).collect();
+        let (by, _) = Self::open(ctx, Event { attendees, ..event }, Some(old));
+        record.send(EventMessage::MarkReplaced { by });
+    }
+
+    /// `None` once it's deleted.
+    pub fn event(&self) -> Option<&Event> { (!self.event.deleted).then_some(&self.event) }
+    /// Whether the event moved to a new instance.
+    pub fn replaced(&self) -> bool { self.replaced_by.is_some() }
+
+    /// Makes an instance holding `event` and shares it with everyone on its role list who may
+    /// see it, except this user: AIR panics if an instance is shared with its own identity.
+    fn open(ctx: &mut Context, event: Event, replaces: Option<EventId>) -> (EventId, Instance<EventRecord>) {
+        let (me, id) = (ctx.air.me(), EventId::random());
+        let names = event.attendees.iter()
+            .filter(|attendee| attendee.name != me && event.visible_to(attendee.role))
+            .map(|attendee| attendee.name)
+            .collect::<BTreeSet<_>>();
+        let init = EventInit { id, event: Box::new(event), replaces };
+        let record = ctx.air.instances::<EventRecord>().create(init);
+        for name in names { record.share(name); }
+        (id, record)
+    }
+
+    /// `init`'s copy of the sent event, cleaned as the edit messages clean their values. One
+    /// that can't be stored (blank title, invalid timing or repeat rule) is kept deleted, since
+    /// `init` can't refuse it. A new event can't start with exceptions, and `signer` becomes its
+    /// creator, and its Owner if it names none. A re-key (`rekey`) keeps its exceptions that
+    /// still fit, its creator and its role list exactly as sent.
+    fn first(event: Event, signer: Name, rekey: bool) -> Event {
+        let exceptions =
+            event.recurrence.as_ref().is_some_and(|rule| !rule.exceptions().is_empty());
+        let start = event.timing.start_date();
+        let recurrence = event.recurrence.clone().map(Recurrence::normalised).map(|mut rule| {
+            let exceptions = std::mem::take(rule.exceptions_mut()).into_iter()
+                .filter_map(|(date, exception)| match exception {
+                    Exception::Changed(changes) => {
+                        Some((date, Exception::Changed(changes.normalised()?)))
+                    }
+                    Exception::Cancelled => Some((date, Exception::Cancelled)),
+                })
+                .collect();
+            *rule.exceptions_mut() = exceptions;
+            rule.pruned(start)
+        });
+        let valid = !event.title.trim().is_empty() && event.timing.is_valid()
+            && (rekey || !exceptions)
+            && recurrence.as_ref().is_none_or(|rule| rule.is_valid(&event.timing));
+        let mut attendees = event.attendees.clone();
+        if !rekey && !attendees.iter().any(|attendee| attendee.role == Role::Owner) {
+            let owner = Attendee {
+                name: signer, role: Role::Owner, response: Response::Accepted, calendar: false,
+            };
+            attendees.insert(0, owner);
+        }
+        let event = Event {
+            title: event.title.trim().to_string(),
+            location: event.location.as_deref().and_then(Event::optional),
+            info: event.info.as_deref().and_then(Event::optional),
+            link: event.link.as_deref().and_then(Event::optional),
+            attendees,
+            recurrence,
+            time_proposals: vec![],
+            deleted: !valid,
+            created_by: if rekey { event.created_by } else { signer },
+            last_changed_by: signer,
+            ..event
+        };
+        Event { private: event.private && event.may_be_private(), ..event }
+    }
+
+    /// What `message` needs the sender's role to allow. Changing or restoring an occurrence
+    /// needs one action per field it sets or clears. Empty (so it's ignored) for restoring an
+    /// occurrence that wasn't changed, a change that sets nothing, and `Respond`, which `apply`
+    /// checks on its own.
+    fn actions(&self, message: &EventMessage) -> Vec<Action> {
+        let action = match message {
+            EventMessage::Delete | EventMessage::CancelOccurrence { .. } => Action::Delete,
+            EventMessage::SetTitle { .. } => Action::Title,
+            EventMessage::SetTiming { .. } => Action::Time,
+            EventMessage::SetLocation { .. } => Action::Location,
+            EventMessage::SetInfo { .. } => Action::Info,
+            EventMessage::SetLink { .. } => Action::Link,
+            EventMessage::SetCategory { .. } => Action::Category,
+            EventMessage::SetPrivate { .. } => Action::Privacy,
+            EventMessage::SetRecurrence { .. } => Action::Recurrence,
+            EventMessage::ChangeOccurrence { changes, .. } => return changes.actions(),
+            EventMessage::RestoreOccurrence { date } => {
+                return self.event.changes(*date).map(Override::actions).unwrap_or_default();
+            }
+            EventMessage::AddAttendee { .. } | EventMessage::SetAttendeeRole { .. }
+            | EventMessage::RemoveAttendee { .. } | EventMessage::MarkReplaced { .. } => {
+                Action::Attendee
+            }
+            EventMessage::Respond { .. } => return vec![],
+        };
+        vec![action]
+    }
+
+    /// Applies a message `apply` has already checked. `signer` sent it. A deleted event only
+    /// takes `MarkReplaced`. No message can remove or demote an Owner or make a new one.
+    fn change(&mut self, message: EventMessage, signer: Name) {
+        let event = &mut self.event;
+        if event.deleted && !matches!(message, EventMessage::MarkReplaced { .. }) { return; }
+        match message {
+            EventMessage::Delete => event.deleted = true,
+            EventMessage::SetTitle { title } => {
+                if let Some(title) = Event::optional(&title) { event.title = title; }
+            }
+            EventMessage::SetTiming { timing } => {
+                if !timing.is_valid() { return; }
+                // Keep the repeat rule meaningful if the start date moves. If it no longer fits
+                // (an `until` before the new start), the whole message is ignored.
+                let recurrence = event.retimed(&timing);
+                if recurrence.as_ref().is_some_and(|recurrence| !recurrence.is_valid(&timing)) {
+                    return;
+                }
+                // Single changes the new rule no longer picks are dropped.
+                event.recurrence =
+                    recurrence.map(|recurrence| recurrence.pruned(timing.start_date()));
+                event.timing = timing;
+                event.time_proposals.clear();
+            }
+            EventMessage::SetLocation { location } => {
+                event.location = location.as_deref().and_then(Event::optional);
+            }
+            EventMessage::SetInfo { info } => {
+                event.info = info.as_deref().and_then(Event::optional);
+            }
+            EventMessage::SetLink { link } => {
+                event.link = link.as_deref().and_then(Event::optional);
+            }
+            EventMessage::SetCategory { category } => event.category = category,
+            EventMessage::SetPrivate { private } => {
+                if !private || event.may_be_private() { event.private = private; }
+            }
+            EventMessage::SetRecurrence { recurrence } => {
+                let Some(mut recurrence) = recurrence else {
+                    event.recurrence = None;
+                    return;
+                };
+                // Exceptions only change through their own messages, so the event's own are kept
+                // and any sent here are ignored.
+                let exceptions = event.recurrence.as_ref()
+                    .map(|current| current.exceptions().clone()).unwrap_or_default();
+                *recurrence.exceptions_mut() = exceptions;
+                let recurrence = recurrence.normalised();
+                if recurrence.is_valid(&event.timing) {
+                    // Single changes the new rule no longer picks are dropped.
+                    event.recurrence = Some(recurrence.pruned(event.timing.start_date()));
+                }
+            }
+            EventMessage::CancelOccurrence { date } => {
+                if let Some(exceptions) = event.exceptions_on(date) {
+                    exceptions.insert(date, Exception::Cancelled);
+                }
+            }
+            EventMessage::ChangeOccurrence { date, changes } => {
+                // Cancelling is permanent, so a cancelled occurrence can't be changed.
+                if let Some(changes) = changes.normalised()
+                    && let Some(exceptions) = event.exceptions_on(date)
+                    && exceptions.get(&date) != Some(&Exception::Cancelled) {
+                    exceptions.insert(date, Exception::Changed(changes));
+                }
+            }
+            EventMessage::RestoreOccurrence { date } => {
+                if let Some(exceptions) = event.exceptions_on(date)
+                    && matches!(exceptions.get(&date), Some(Exception::Changed(_))) {
+                    exceptions.remove(&date);
+                }
+            }
+            EventMessage::AddAttendee { name, role } => {
+                if role != Role::Owner && event.visible_to(role) && event.role(name).is_none() {
+                    let invited =
+                        Attendee { name, role, response: Response::Pending, calendar: false };
+                    event.attendees.push(invited);
+                }
+            }
+            EventMessage::SetAttendeeRole { name, role } => {
+                let current = event.role(name);
+                if role != Role::Owner && event.visible_to(role)
+                    && current.is_some_and(|current| current != Role::Owner) {
+                    event.attendees.iter_mut().filter(|attendee| attendee.name == name)
+                        .for_each(|attendee| attendee.role = role);
+                }
+            }
+            EventMessage::RemoveAttendee { name } => {
+                if event.role(name).is_some_and(|role| role != Role::Owner) {
+                    event.attendees.retain(|attendee| attendee.name != name);
+                }
+            }
+            EventMessage::Respond { response } => {
+                event.attendees.iter_mut().filter(|attendee| attendee.name == signer)
+                    .for_each(|attendee| attendee.response = response);
+            }
+            EventMessage::MarkReplaced { by } => self.replaced_by = Some(by),
+        }
+    }
+}
+
+impl Contract for EventRecord {
+    type Init = EventInit;
+    type Message = EventMessage;
+    type Result = ();
+
+    fn id() -> Id { Id::hash("CoconutEventV6") }
+
+    /// `metadata.signer` made this instance; on a re-key that may be an Editor, so it gets no
+    /// role from that.
+    fn init(init: EventInit, metadata: Metadata) -> Self {
+        let EventInit { id, event, replaces } = init;
+        let event = Self::first(*event, metadata.signer, replaces.is_some());
+        EventRecord { id, event, created_on: metadata.signer, replaces, replaced_by: None }
+    }
+
+    /// AIR checked the signature, so `metadata.signer` is the sender. Their role on the role
+    /// list must allow every action the message needs, or it's ignored whole; `Respond` only
+    /// needs them on the list. A replaced event ignores everything.
+    fn apply(&mut self, message: EventMessage, metadata: Metadata) {
+        let signer = metadata.signer;
+        if self.replaced_by.is_some() { return; }
+        let Some(role) = self.event.role(signer) else { return };
+        let respond = matches!(message, EventMessage::Respond { .. });
+        let actions = self.actions(&message);
+        let allowed = !actions.is_empty() && actions.into_iter().all(|action| role.allows(action));
+        if !respond && !allowed { return; }
+        // The event as it was, so `last_changed_by` only moves if the message changed it. An
+        // attendee's answer isn't a change to the event.
+        let before = self.event.clone();
+        self.change(message, signer);
+        if !respond && self.event != before { self.event.last_changed_by = signer; }
+    }
+}
+
+/// The events the month and day views show, read once per page build so each day doesn't
+/// borrow every instance again.
+pub struct Agenda {
+    records: Vec<(Instance<EventRecord>, Event)>,
+    /// Everyone whose calendar is shared with this user, shown or not, with this user's most
+    /// powerful role on its events.
+    layers: BTreeMap<Name, Role>,
+}
+
+impl Agenda {
+    /// Keeps each of `records` that isn't deleted or replaced and passes the contacts-only
+    /// filter: made by this user or a contact (someone with a profile on this device, or in
+    /// the People tab's defaults), not hidden in `settings`, and not in a shared calendar
+    /// (`Event::layer`) this user hasn't turned on. A record that says it replaces
+    /// another counts only if it keeps the old event's Owners and whoever made it could manage
+    /// the old event's attendees; one that fails is ignored and the old one stays. If the old
+    /// one isn't held here, there's nothing to replace and it shows as an event of its own.
+    pub fn new(ctx: &mut Context, records: Vec<Instance<EventRecord>>, settings: &Instance<Settings>) -> Agenda {
+        let me = ctx.air.me();
+        let settings = settings.pending();
+        let contacts = ctx.air.instances::<Profile>().list().into_values()
+            .filter_map(|profile| profile.pending().name)
+            .chain(settings.defaults().keys().copied())
+            .collect::<BTreeSet<_>>();
+        let states = records.into_iter().map(|record| {
+            let state = record.pending().clone();
+            (record, state)
+        }).collect::<Vec<_>>();
+        let held = states.iter().map(|(_, state)| (state.id, state)).collect::<BTreeMap<_, _>>();
+        let accepted = |state: &EventRecord| {
+            state.replaces.and_then(|old| held.get(&old)).is_none_or(|old| {
+                old.event.owners() == state.event.owners()
+                    && old.event.allows(state.created_on, &[Action::Attendee])
+            })
+        };
+        let replaced = states.iter()
+            .filter(|(_, state)| accepted(state))
+            .filter_map(|(_, state)| state.replaces)
+            .collect::<BTreeSet<_>>();
+        let visible = states.iter().map(|(record, state)| {
+            let sender = state.created_on;
+            !state.event.deleted && state.replaced_by.is_none() && !replaced.contains(&state.id)
+                && accepted(state) && (sender == me || contacts.contains(&sender))
+                && !settings.hidden(record.id(), sender)
+        }).collect::<Vec<_>>();
+        // Sorted, so collecting keeps each owner's last, most powerful role.
+        let mut layers = states.iter().zip(&visible).filter(|(_, visible)| **visible)
+            .filter_map(|((_, state), _)| Some((state.event.layer(me)?, state.event.role(me)?)))
+            .collect::<Vec<_>>();
+        layers.sort();
+        let layers = layers.into_iter().collect();
+        let records = states.into_iter().zip(visible)
+            .filter(|((_, state), visible)| {
+                *visible && state.event.layer(me).is_none_or(|owner| settings.calendar_shown(owner))
+            })
+            .map(|((record, state), _)| (record, state.event))
+            .collect();
+        Agenda { records, layers }
+    }
+
+    pub fn layers(&self) -> &BTreeMap<Name, Role> { &self.layers }
+
+    /// Occurrences on `date` in the viewer's time zone `zone`, including every occurrence of a
+    /// repeating event that covers it: all-day ones first, then by start.
+    pub fn on(&self, date: NaiveDate, zone: Tz) -> Vec<Occurrence<'_>> {
+        let mut occurrences = self.records.iter()
+            .flat_map(|(record, event)| {
+                event.covering(date, zone).into_iter().map(move |(original, timing)| {
+                    Occurrence { record, event, date: original, timing }
+                })
+            })
+            .collect::<Vec<_>>();
+        occurrences.sort_by_key(|occurrence| occurrence.timing.instants().map(|(start, _)| start));
+        occurrences
+    }
+}
+
+/// One appearance of an event on a day.
+#[derive(Debug, Clone, Copy)]
+pub struct Occurrence<'a> {
+    record: &'a Instance<EventRecord>,
+    event: &'a Event,
+    date: NaiveDate,
+    timing: Timing,
+}
+
+impl<'a> Occurrence<'a> {
+    /// The event's instance, for its detail page.
+    pub fn record(&self) -> &'a Instance<EventRecord> { self.record }
+    /// The series. Use `title` and `timing` for this occurrence's own values.
+    pub fn event(&self) -> &'a Event { self.event }
+    /// Its own title if it was renamed, else the series'.
+    pub fn title(&self) -> &'a str {
+        self.event.changes(self.date).and_then(Override::title).unwrap_or(&self.event.title)
+    }
+    /// The date it would normally start on, in the event's own zone. It identifies the
+    /// occurrence within its series.
+    pub fn date(&self) -> NaiveDate { self.date }
+    /// This occurrence's own timing; the event's `timing` is only the first one's.
+    pub fn timing(&self) -> &Timing { &self.timing }
+}

@@ -1,0 +1,145 @@
+use chk::profiles::Profile;
+use chk::{
+    Action, AvatarContent, AvatarPurpose, Bumper, Context, Display, Flow, Form, FormAction,
+    FormComplete, FormItem, FormSubmit, Icons, ListItem, Offset, Page, PageType, State, Success,
+    Theme, Watch,
+};
+use ramp::prism::air::{Instance, Name};
+
+use crate::{Event, EventMessage, EventRecord, Role, Settings};
+
+use super::{EventScreen, PeopleScreen};
+
+/// An event's role list, and the flows that invite and remove people. Only a role that allows
+/// `Attendee` (an Owner or Editor, such as the user's bot) sees Invite people and can tap someone
+/// to remove them.
+pub struct AttendeesScreen;
+impl AttendeesScreen {
+    /// The Owner comes first, marked "Owner"; everyone else follows by username, with their
+    /// answer as the subtitle. chk pops the page a second bumper button opens, so removing is a
+    /// tap on the person's row instead of a bumper button.
+    pub fn flow(record: Instance<EventRecord>, settings: &Instance<Settings>) -> Flow {
+        let settings = settings.clone();
+        Flow::new(vec![Page::watching(
+            (Watch::contract(record), Watch::list::<Profile>()),
+            move |ctx: &mut Context, theme: &Theme, (record, _): (Instance<EventRecord>, Vec<Instance<Profile>>)| {
+                let (event, replaced) = {
+                    let state = record.pending();
+                    (state.event().cloned(), state.replaced())
+                };
+                let gone = |message: &str| {
+                    let items = vec![Display::instructions(message)];
+                    PageType::display("Attendees", items, None, Bumper::None, Offset::Center)
+                };
+                if replaced { return gone("This event was cancelled."); }
+                let Some(event) = event else { return gone("This event was deleted.") };
+                let mut people = event.attendees().iter().map(|attendee| {
+                    let (avatar, username) = PeopleScreen::person(ctx, &settings, attendee.name());
+                    (*attendee, avatar, username)
+                }).collect::<Vec<_>>();
+                people.sort_by_key(|(attendee, _, username)| {
+                    (attendee.role() != Role::Owner, username.clone())
+                });
+                let manage = event.allows(ctx.air.me(), &[crate::Action::Attendee]);
+                let rows = people.into_iter().map(|(attendee, avatar, username)| {
+                    let (subtitle, confirm) = match attendee.role() {
+                        Role::Owner => ("Owner", None),
+                        _ => {
+                            let name = attendee.name();
+                            let confirm = manage.then(|| {
+                                Self::confirm(record.clone(), name, avatar.clone(), &username)
+                            });
+                            (attendee.response().label(), confirm)
+                        }
+                    };
+                    ListItem::avatar(avatar, &username, subtitle, None, confirm)
+                }).collect();
+                let mut items = vec![Display::list(None, rows, None)];
+                // Reads can't be limited, so only an Owner may hold a private event.
+                if manage && event.private() {
+                    items.push(Display::instructions("Private events can't be shared."));
+                }
+                if manage { items.push(Display::instructions("Tap someone to remove them.")); }
+                let bumper = match manage && !event.private() {
+                    true => {
+                        let invite = Self::invite(ctx, theme, record.clone(), &event);
+                        Bumper::custom("Invite people", Action::flow(Flow::from_form(invite)))
+                    }
+                    false => Bumper::None,
+                };
+                PageType::display("Attendees", items, None, bumper, Offset::Start)
+            },
+        )])
+    }
+
+    /// Invite people: pick people this device knows (or a new contact). Each joins as a Viewer:
+    /// the event is shared with them, then added to its role list. People already on it, and
+    /// this user, aren't offered, and are skipped on submit.
+    fn invite(ctx: &mut Context, theme: &Theme, mut record: Instance<EventRecord>, event: &Event) -> Form {
+        let me = ctx.air.me();
+        let attending = event.attendees().iter().map(|attendee| attendee.name())
+            .chain([me]).collect::<Vec<_>>();
+        let mut known = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
+            let profile = profile.pending();
+            let name = profile.name.filter(|name| !attending.contains(name))?;
+            Some((name, profile.avatar.clone(), profile.username.clone(), profile.name()))
+        }).collect::<Vec<_>>();
+        known.sort_by_key(|(name, ..)| *name);
+        known.dedup_by_key(|(name, ..)| *name);
+        let items = known.into_iter().map(|(name, avatar, username, key)| {
+            (ListItem::avatar(avatar, &username, &key, None, None), name)
+        }).collect();
+        let already = "Already on this event.";
+        let new_contact = PeopleScreen::new_contact(theme, attending, already);
+        let new_contact = Action::flow(Flow::from_form(new_contact));
+        let new_contact = FormAction::Custom("New contact".into(), None, Icons::Add, new_contact);
+        let actions = Some(vec![new_contact]);
+        let search = FormItem::search("Invite People", "Search people", items, actions);
+
+        let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
+            let [State::Search(names)] = states.as_slice() else { return FormComplete::None };
+            let me = ctx.air.me();
+            for name in names.iter().copied().filter(|name| *name != me) {
+                let shareable = record.pending().event().is_some_and(|event| {
+                    event.role(name).is_none() && event.visible_to(Role::Viewer)
+                });
+                if !shareable { continue; }
+                record.share(name);
+                record.send(EventMessage::AddAttendee { name, role: Role::Viewer });
+            }
+            FormComplete::None
+        }) as Box<dyn FormSubmit>;
+        let success = |states: Vec<State>| {
+            let count = match states.as_slice() {
+                [State::Search(names)] => names.len(),
+                _ => 0,
+            };
+            let message = match count {
+                1 => "1 person invited".to_string(),
+                count => format!("{count} people invited"),
+            };
+            (Icons::Checkmark, message)
+        };
+        let success = Success::new("People Invited", success);
+        Form::flow(theme, vec![search], None, Some(success), submit)
+    }
+
+    /// Asks first. Remove takes them off (see `EventRecord::remove_attendee`) and closes this
+    /// page, the attendees and the event under them, back to the day screen. The
+    /// event may have moved to a new instance, which the day screen shows. Cancel closes only
+    /// this page.
+    fn confirm(mut record: Instance<EventRecord>, name: Name, avatar: AvatarContent, username: &str) -> Flow {
+        let remove = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+            EventRecord::remove_attendee(ctx, &mut record, name);
+            EventScreen::back_by(3).run(ctx, theme)
+        });
+        let items = vec![
+            Display::avatar(avatar, AvatarPurpose::None),
+            Display::confirmation_message(&format!("Remove {username}?")),
+            Display::instructions("They'll be taken off this event."),
+        ];
+        let bumper = Bumper::double("Remove", remove, "Cancel", Action::None);
+        let page = PageType::display("Remove Someone", items, None, bumper, Offset::Center);
+        Flow::new(vec![Page::Static(Box::new(page))])
+    }
+}

@@ -3,10 +3,12 @@ use chk::{
 };
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
+use chk::profiles::Profile;
 use ramp::prism::{air::Instance, drawable::{Color, text::{Align, Text}}};
 
-use crate::{Calendar, Event, Occurrence, Timing};
+use crate::{Agenda, Event, EventRecord, Occurrence, Settings, Timing};
 
+mod attendees;
 mod detail;
 pub use detail::EventScreen;
 mod new_event;
@@ -17,21 +19,24 @@ pub use people::PeopleScreen;
 
 pub struct MonthScreen;
 impl MonthScreen {
-    pub fn root(calendar: Instance<Calendar>) -> Root {
+    /// Every visible event this user holds, their own and those shared with them. It rebuilds
+    /// when any event changes or arrives, when the settings change, and when a profile is added
+    /// (a new contact can make hidden events appear).
+    pub fn root(settings: Instance<Settings>) -> Root {
         Root::custom(Page::watching(
-            Watch::contract(calendar),
-            |ctx: &mut Context, theme: &Theme, calendar: Instance<Calendar>| {
-                let (state, now, first) = (calendar.pending(), Utc::now(), Event::window_start());
-                let zone = Timing::device_zone();
+            (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
+            |ctx: &mut Context, theme: &Theme,
+             (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
+                let agenda = Agenda::new(ctx, records, &settings);
+                let (now, first, zone) = (Utc::now(), Event::window_start(), Timing::device_zone());
                 let months = (0..13u32)
                     .map(|month| first + Months::new(month))
                     .map(|start| {
-                        Self::month_display(ctx, theme, &calendar, &state, start, now, zone)
+                        Self::month_display(ctx, theme, &agenda, &settings, start, now, zone)
                     })
                     .collect();
-                drop(state);
                 let new_event = Box::new(move |_ctx: &mut Context, theme: &Theme| {
-                    Flow::from_form(NewEvent::picker(theme, calendar.clone(), None))
+                    Flow::from_form(NewEvent::picker(theme, settings.clone(), None))
                 });
                 PageType::root(
                     "Calendar", vec![], months, None,
@@ -43,7 +48,7 @@ impl MonthScreen {
 
     /// One month's list, from its first day `start`: a row per day, each opening that day.
     fn month_display(
-        ctx: &Context, theme: &Theme, calendar: &Instance<Calendar>, state: &Calendar,
+        ctx: &Context, theme: &Theme, agenda: &Agenda, settings: &Instance<Settings>,
         start: NaiveDate, now: DateTime<Utc>, zone: Tz,
     ) -> Display {
         let width = ctx.window.area().size.0;
@@ -51,13 +56,13 @@ impl MonthScreen {
         let today = now.with_timezone(&zone).date_naive();
         let end = start + Months::new(1);
         let days = start.iter_days().take_while(|day| *day < end).map(|day| {
-            let summary = Self::summary(state.on(day, zone), day, now, zone)
+            let summary = Self::summary(agenda.on(day, zone), day, now, zone)
                 .map(|summary| DayScreen::fit_label(theme, width, &summary, false));
             let weekday = match day == today {
                 true => format!("{} · Today", day.format("%A")),
                 false => day.format("%A").to_string(),
             };
-            let flow = DayScreen::flow(calendar.clone(), day);
+            let flow = DayScreen::flow(settings.clone(), day);
             ListItem::plain(&day.day().to_string(), &weekday, summary.as_deref(), Some(flow))
                 .with_badge(day == today)
         }).collect();
@@ -105,13 +110,14 @@ pub struct DayScreen;
 impl DayScreen {
     /// Every day on the month opens one, even with no events. Today and later days have a
     /// Create Event button that starts the new-event flow on this day.
-    pub fn flow(calendar: Instance<Calendar>, day: NaiveDate) -> Flow {
+    pub fn flow(settings: Instance<Settings>, day: NaiveDate) -> Flow {
         Flow::new(vec![Page::watching(
-            Watch::contract(calendar),
-            move |ctx: &mut Context, theme: &Theme, calendar: Instance<Calendar>| {
+            (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
+            move |ctx: &mut Context, theme: &Theme,
+                  (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
                 let zone = Timing::device_zone();
-                let rows = calendar
-                    .pending()
+                let agenda = Agenda::new(ctx, records, &settings);
+                let rows = agenda
                     .on(day, zone)
                     .into_iter()
                     .map(|occurrence| {
@@ -124,11 +130,20 @@ impl DayScreen {
                             (None, None) => category.to_string(),
                         };
                         let width = ctx.window.area().size.0;
+                        // An event from a calendar shared with this user starts with its owner.
+                        let subtitle = match event.layer(ctx.air.me()) {
+                            Some(owner) => {
+                                let (_, name) = PeopleScreen::person(ctx, &settings, owner);
+                                let subtitle = format!("{name} · {subtitle}");
+                                Self::fit_label(theme, width, &subtitle, false)
+                            }
+                            None => subtitle,
+                        };
                         let title = Self::fit_label(theme, width, occurrence.title(), false);
                         let time = Self::time_label(occurrence.timing(), day, zone);
                         let time = Self::fit_label(theme, width, &time, false);
-                        let detail =
-                            EventScreen::flow(calendar.clone(), occurrence.id(), occurrence.date());
+                        let record = occurrence.record().clone();
+                        let detail = EventScreen::flow(record, &settings, occurrence.date());
                         ListItem::plain(&title, &subtitle, Some(&time), Some(detail))
                     })
                     .collect::<Vec<_>>();
@@ -141,7 +156,7 @@ impl DayScreen {
                 // A past day can't get a new event: the forms only make today or later.
                 let bumper = match day >= Timing::today() {
                     true => {
-                        let picker = NewEvent::picker(theme, calendar.clone(), Some(day));
+                        let picker = NewEvent::picker(theme, settings.clone(), Some(day));
                         Bumper::custom("Create Event", Action::flow(Flow::from_form(picker)))
                     }
                     false => Bumper::None,

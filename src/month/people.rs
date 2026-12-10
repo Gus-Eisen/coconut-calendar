@@ -8,47 +8,58 @@ use ramp::prism::air::{Instance, Name};
 
 use std::collections::BTreeMap;
 
-use crate::{Calendar, Role};
+use crate::{Agenda, EventRecord, Role, Settings, SettingsMessage};
 
 use super::{DayScreen, EventScreen};
 
-/// The People tab: everyone with a role on the calendar, and the pages that manage them. Only
-/// a role that allows `Members` (an Owner) sees Add Person, Change role and Remove.
+/// The People tab: this user's sharing defaults. Everyone on it gets every new event this user
+/// creates, with their role; changing it never touches events already made. They're this
+/// user's own settings, so Add Person, Rename, Change role and Remove always show. Below them,
+/// "Shared with me" lists the calendars others share with this user, each shown or hidden.
 pub struct PeopleScreen;
 impl PeopleScreen {
-    /// The creator comes first, marked "created this calendar", with no detail page: there's
+    /// This user comes first, marked "created this calendar", with no detail page: there's
     /// nothing to change or remove. Everyone else follows by username. The header shows this
     /// user's AIR name as a QR code, for Add Person's New contact on another device.
-    pub fn root(calendar: Instance<Calendar>) -> Root {
+    pub fn root(settings: Instance<Settings>) -> Root {
         Root::custom(Page::watching(
-            // DEV 6a: remove in 6b (the `Watch::list::<Calendar>()` and `calendars`)
-            (Watch::contract(calendar), Watch::list::<Profile>(), Watch::list::<Calendar>()),
+            (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
             |ctx: &mut Context, _theme: &Theme,
-             (calendar, _, calendars): (Instance<Calendar>, Vec<Instance<Profile>>, Vec<Instance<Calendar>>)| {
-                let (creator, members, mine) = {
-                    let state = calendar.pending();
-                    (state.creator(), state.members().clone(), state.role(ctx.air.me()))
-                };
-                let mut people = members.into_iter().map(|(name, role)| {
-                    let (avatar, username) = Self::person(ctx, name);
-                    (name, role, avatar, username)
-                }).collect::<Vec<_>>();
-                people.sort_by_key(|(name, _, _, username)| (*name != creator, username.clone()));
+             (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
+                let me = ctx.air.me();
+                let defaults = settings.pending().defaults().clone();
+                let mut people = [(me, Role::Owner)].into_iter().chain(defaults)
+                    .map(|(name, role)| {
+                        let (avatar, username) = Self::person(ctx, &settings, name);
+                        (name, role, avatar, username)
+                    })
+                    .collect::<Vec<_>>();
+                people.sort_by_key(|(name, _, _, username)| (*name != me, username.clone()));
                 let rows = people.into_iter().map(|(name, role, avatar, username)| {
-                    let (subtitle, flow) = match name == creator {
+                    let (subtitle, flow) = match name == me {
                         true => (format!("{} · created this calendar", role.label()), None),
                         false => {
-                            (role.label().to_string(), Some(Self::detail(calendar.clone(), name)))
+                            (role.label().to_string(), Some(Self::detail(settings.clone(), name)))
                         }
                     };
                     ListItem::avatar(avatar, &username, &subtitle, None, flow)
                 }).collect();
-                let add = mine.is_some_and(|role| role.allows(crate::Action::Members)).then(|| {
-                    let add = move |ctx: &mut Context, theme: &Theme| {
-                        Flow::from_form(Self::add(ctx, theme, calendar.clone()))
-                    };
-                    ("Add Person".to_string(), Box::new(add) as Box<dyn FlowBuilder>)
-                });
+                let layers = Agenda::new(ctx, records, &settings).layers().clone();
+                let mut shared = layers.into_iter().map(|(owner, role)| {
+                    let (avatar, username) = Self::person(ctx, &settings, owner);
+                    (owner, role, avatar, username)
+                }).collect::<Vec<_>>();
+                shared.sort_by_key(|(_, _, _, username)| username.clone());
+                let shared = shared.into_iter().map(|(owner, role, avatar, username)| {
+                    let shown = Self::shown(settings.pending().calendar_shown(owner));
+                    let subtitle = format!("{} · {shown}", role.label());
+                    let flow = Self::shared(settings.clone(), owner, role);
+                    ListItem::avatar(avatar, &username, &subtitle, None, Some(flow))
+                }).collect::<Vec<_>>();
+                let add = move |ctx: &mut Context, theme: &Theme| {
+                    Flow::from_form(Self::add(ctx, theme, settings.clone()))
+                };
+                let add = Some(("Add Person".to_string(), Box::new(add) as Box<dyn FlowBuilder>));
                 let qr_code = |ctx: &mut Context, _theme: &Theme| {
                     let page = PageType::display_qr_code(
                         "My AirName", &ctx.air.me().to_string(), "Scan to add me on Coconut.",
@@ -58,50 +69,37 @@ impl PeopleScreen {
                 };
                 let header = Some((Icons::QrCode, Box::new(qr_code) as Box<dyn FlowBuilder>));
                 let mut lists = vec![Display::list(None, rows, None)];
-                // DEV 6a: remove in 6b
-                {
-                    let me = ctx.air.me();
-                    let shared = calendars.into_iter()
-                        .filter(|shared| shared.pending().creator() != me)
-                        .map(|shared| {
-                            let (creator, role, count) = {
-                                let state = shared.pending();
-                                let role = state.role(me).map_or("none", Role::label);
-                                (state.creator(), role, state.event_count())
-                            };
-                            let (avatar, username) = Self::person(ctx, creator);
-                            let subtitle = format!("Your role: {role} · {count} events");
-                            let flow = Some(Self::send_test(shared));
-                            ListItem::avatar(avatar, &username, &subtitle, None, flow)
-                        })
-                        .collect::<Vec<_>>();
-                    if !shared.is_empty() {
-                        lists.push(Display::list(Some("Shared with me (dev)"), shared, None));
-                    }
+                if !shared.is_empty() {
+                    lists.push(Display::list(Some("Shared with me"), shared, None));
                 }
                 PageType::root("People", vec![], lists, header, add, None)
             },
         ))
     }
 
-    /// `name`'s avatar and username, "{username} (you)" for this device's user. Someone with
-    /// no profile here shows a short form of their key instead.
-    pub fn person(ctx: &mut Context, name: Name) -> (AvatarContent, String) {
-        let me = ctx.air.me();
-        let profile = match name == me {
+    /// `name`'s avatar and the name to show: this user's nickname for them, or else their
+    /// username. This device's user has no nickname and shows as "{username} (you)".
+    pub fn person(ctx: &mut Context, settings: &Instance<Settings>, name: Name) -> (AvatarContent, String) {
+        let (avatar, username) = Self::profile(ctx, name);
+        match name == ctx.air.me() {
+            true => (avatar, format!("{username} (you)")),
+            false => (avatar, settings.pending().nickname(name).map_or(username, str::to_string)),
+        }
+    }
+
+    /// `name`'s avatar and username from their profile. Someone with no profile here shows a
+    /// short form of their key instead.
+    fn profile(ctx: &mut Context, name: Name) -> (AvatarContent, String) {
+        let profile = match name == ctx.air.me() {
             true => Some(Profile::me(ctx)),
             false => Profile::try_from_name(ctx, name),
         };
-        let (avatar, username) = match profile {
+        match profile {
             Some(profile) => {
                 let profile = profile.pending();
                 (profile.avatar.clone(), profile.username.clone())
             }
             None => (AvatarContent::default(), Self::key(name)),
-        };
-        match name == me {
-            true => (avatar, format!("{username} (you)")),
-            false => (avatar, username),
         }
     }
 
@@ -112,22 +110,17 @@ impl PeopleScreen {
         format!("{}...{}", &key[..17], &key[key.len() - 4..])
     }
 
-    /// One person's page: their role, what it sees and what it can do. If they're removed
-    /// while it's open, it says so.
-    fn detail(calendar: Instance<Calendar>, name: Name) -> Flow {
+    /// One person's page: their default role, what it sees and what it can do. If they're
+    /// removed while it's open, it says so.
+    fn detail(settings: Instance<Settings>, name: Name) -> Flow {
         Flow::new(vec![Page::watching(
-            (Watch::contract(calendar), Watch::list::<Profile>()),
-            move |ctx: &mut Context, theme: &Theme, (calendar, _): (Instance<Calendar>, Vec<Instance<Profile>>)| {
-                let (role, mine) = {
-                    let state = calendar.pending();
-                    let role = state.role(name).filter(|_| name != state.creator());
-                    (role, state.role(ctx.air.me()))
-                };
-                let Some(role) = role else {
-                    let gone = vec![Display::instructions("They're no longer on this calendar.")];
+            (Watch::contract(settings), Watch::list::<Profile>()),
+            move |ctx: &mut Context, theme: &Theme, (settings, _): (Instance<Settings>, Vec<Instance<Profile>>)| {
+                let Some(role) = settings.pending().defaults().get(&name).copied() else {
+                    let gone = vec![Display::instructions("They're no longer in People.")];
                     return PageType::display("Person", gone, None, Bumper::None, Offset::Center);
                 };
-                let (avatar, username) = Self::person(ctx, name);
+                let (avatar, username) = Self::person(ctx, &settings, name);
                 let width = ctx.window.area().size.0;
                 let rows = [
                     ("Role", role.label()), ("Sees", role.visibility().label()),
@@ -137,40 +130,87 @@ impl PeopleScreen {
                         TableItem::new(label, &DayScreen::fit_label(theme, width, value, true))
                     })
                     .to_vec();
-                let actions = mine.is_some_and(|role| role.allows(crate::Action::Members)).then(|| {
-                    let change = Self::change_role(theme, calendar.clone(), name, role);
-                    let change = Flow::from_form(change);
-                    let remove = Self::remove(calendar.clone(), name, avatar.clone(), &username);
-                    // DEV 6a: remove in 6b. AIR panics if an instance is shared with its own
-                    // identity, so this does nothing for this device's user.
-                    let shared = calendar.clone();
-                    let share = Action::custom(move |ctx: &mut Context, _theme: &Theme| {
-                        if name != ctx.air.me() { shared.share(name); }
-                    });
-                    vec![
-                        ActionItem::new(Action::flow(change), "Change role", Icons::Edit),
-                        ActionItem::new(Action::flow(remove), "Remove", Icons::Delete),
-                        // DEV 6a: remove in 6b
-                        ActionItem::new(share, "Share calendar (dev)", Icons::Send),
-                    ]
-                });
+                let change = Self::change_role(theme, settings.clone(), name, role);
+                let change = Flow::from_form(change);
+                let (_, original) = Self::profile(ctx, name);
+                let rename = Self::rename(theme, settings.clone(), name, &username, original);
+                let rename = Flow::from_form(rename);
+                let remove = Self::remove(settings.clone(), name, avatar.clone(), &username);
+                let actions = vec![
+                    ActionItem::new(Action::flow(rename), "Rename", Icons::Edit),
+                    ActionItem::new(Action::flow(change), "Change role", Icons::Edit),
+                    ActionItem::new(Action::flow(remove), "Remove", Icons::Delete),
+                ];
                 let items = vec![
                     Display::avatar(avatar, AvatarPurpose::None),
-                    Display::table("Access", rows, actions),
+                    Display::table("Access", rows, Some(actions)),
+                    Display::instructions(Self::sharing(role)),
                 ];
                 PageType::display(&username, items, None, Bumper::None, Offset::Start)
             },
         )])
     }
 
+    /// One calendar shared with this user: their `role` on it, and whether its events show in
+    /// the month and day lists. It starts hidden.
+    fn shared(settings: Instance<Settings>, owner: Name, role: Role) -> Flow {
+        Flow::new(vec![Page::watching(
+            (Watch::contract(settings), Watch::list::<Profile>()),
+            move |ctx: &mut Context, theme: &Theme, (settings, _): (Instance<Settings>, Vec<Instance<Profile>>)| {
+                let (avatar, username) = Self::person(ctx, &settings, owner);
+                let shown = settings.pending().calendar_shown(owner);
+                let width = ctx.window.area().size.0;
+                let rows = [("Role", role.label()), ("Events", Self::shown(shown))]
+                    .map(|(label, value)| {
+                        TableItem::new(label, &DayScreen::fit_label(theme, width, value, true))
+                    })
+                    .to_vec();
+                let (label, icon, message) = match shown {
+                    true => ("Hide", Icons::Close, SettingsMessage::HideCalendar { owner }),
+                    false => ("Show", Icons::Check, SettingsMessage::ShowCalendar { owner }),
+                };
+                let mut toggling = settings.clone();
+                let toggle = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
+                    toggling.send(message.clone());
+                });
+                let toggle = vec![ActionItem::new(toggle, label, icon)];
+                let items = vec![
+                    Display::avatar(avatar, AvatarPurpose::None),
+                    Display::table("Calendar", rows, Some(toggle)),
+                    Display::instructions("Turn it on to see their events in your calendar."),
+                ];
+                PageType::display(&username, items, None, Bumper::None, Offset::Start)
+            },
+        )])
+    }
+
+    fn shown(shown: bool) -> &'static str { if shown { "Shown" } else { "Hidden" } }
+
+    /// What a default role means for sharing. A bot added as a default is no different: it
+    /// gets only events made after it's added.
+    fn sharing(role: Role) -> &'static str {
+        match role {
+            Role::Availability => {
+                "Availability sharing comes in a later step; no events are shared with them yet."
+            }
+            _ => "They'll get every new event you create, with this role.",
+        }
+    }
+
     /// Add Person: pick people this device knows (or a new contact), then a role, then Review
-    /// and Success. People already on the calendar aren't offered, and are skipped on submit.
-    fn add(ctx: &mut Context, theme: &Theme, mut calendar: Instance<Calendar>) -> Form {
-        let members = calendar.pending().members().keys().copied().collect::<Vec<_>>();
+    /// and Success. People already in People aren't offered, and are skipped on submit. Events
+    /// that already exist aren't shared with them.
+    fn add(ctx: &mut Context, theme: &Theme, mut settings: Instance<Settings>) -> Form {
+        let me = ctx.air.me();
+        let members = settings.pending().defaults().keys().copied().chain([me])
+            .collect::<Vec<_>>();
         let mut known = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
-            let profile = profile.pending();
-            let name = profile.name.filter(|name| !members.contains(name))?;
-            Some((name, profile.avatar.clone(), profile.username.clone(), profile.name()))
+            let (name, key) = {
+                let profile = profile.pending();
+                (profile.name.filter(|name| !members.contains(name))?, profile.name())
+            };
+            let (avatar, username) = Self::person(ctx, &settings, name);
+            Some((name, avatar, username, key))
         }).collect::<Vec<_>>();
         known.sort_by_key(|(name, ..)| *name);
         known.dedup_by_key(|(name, ..)| *name);
@@ -185,19 +225,22 @@ impl PeopleScreen {
             usernames.get(name).cloned().unwrap_or_else(|| Self::key(*name))
         };
 
-        let new_contact = Action::flow(Flow::from_form(Self::new_contact(theme, members)));
+        let already = "Already in People.";
+        let new_contact = Self::new_contact(theme, members, already);
+        let new_contact = Action::flow(Flow::from_form(new_contact));
         let new_contact = FormAction::Custom("New contact".into(), None, Icons::Add, new_contact);
         let search = FormItem::search("Add Person", "Search people", items, Some(vec![new_contact]));
         let roles = Role::options().map(|role| (role.label(), role.description())).to_vec();
         let inputs = vec![search, FormItem::enumerator("Role", roles)];
 
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
+        let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
             let [State::Search(names), State::Enumerator(index)] = states.as_slice() else {
                 unreachable!()
             };
-            for name in names {
-                if calendar.pending().role(*name).is_none() {
-                    Calendar::set_role(&mut calendar, *name, Role::options()[*index]);
+            let role = Role::options()[*index];
+            for name in names.iter().copied().filter(|name| *name != ctx.air.me()) {
+                if !settings.pending().defaults().contains_key(&name) {
+                    settings.send(SettingsMessage::SetDefault { name, role });
                 }
             }
             FormComplete::None
@@ -207,10 +250,14 @@ impl PeopleScreen {
             let [State::Search(names), State::Enumerator(index)] = states.as_slice() else {
                 unreachable!()
             };
+            let role = Role::options()[*index];
             let rows = names.iter().map(|name| TableItem::new("Person", &review_username(name)))
-                .chain([TableItem::new("Role", Role::options()[*index].label())])
+                .chain([TableItem::new("Role", role.label())])
                 .collect();
-            vec![Display::table("New person", rows, None)]
+            vec![
+                Display::table("New person", rows, None),
+                Display::instructions(Self::sharing(role)),
+            ]
         };
         let success = move |states: Vec<State>| {
             let [State::Search(names), State::Enumerator(index)] = states.as_slice() else {
@@ -228,8 +275,9 @@ impl PeopleScreen {
     }
 
     /// Paste or scan someone's AIR name. It makes them a profile on this device and selects
-    /// them in the search, as chk's group "Add members" does.
-    fn new_contact(theme: &Theme, members: Vec<Name>) -> Form {
+    /// them in the search, as chk's group "Add members" does. Anyone in `members` is refused
+    /// with the message `already`.
+    pub fn new_contact(theme: &Theme, members: Vec<Name>, already: &'static str) -> Form {
         let submit = Box::new(|ctx: &mut Context, states: &Vec<State>| {
             let [State::Text(value)] = states.as_slice() else { unreachable!() };
             let Ok(name) = value.trim().parse::<Name>() else { return FormComplete::None };
@@ -243,7 +291,7 @@ impl PeopleScreen {
             "New contact", "AIR name", Some(actions),
             move |_ctx: &mut Context, value: String| match value.trim().parse::<Name>() {
                 Ok(name) if members.contains(&name) => {
-                    FormValidState::InvalidWithData("Already on this calendar.".into())
+                    FormValidState::InvalidWithData(already.into())
                 }
                 Ok(_) => FormValidState::Valid,
                 Err(_) => FormValidState::InvalidWithData("Enter a valid AIR name.".into()),
@@ -253,7 +301,7 @@ impl PeopleScreen {
     }
 
     /// chk selects the first option, so put the current role there on this form.
-    fn change_role(theme: &Theme, mut calendar: Instance<Calendar>, name: Name, current: Role) -> Form {
+    fn change_role(theme: &Theme, mut settings: Instance<Settings>, name: Name, current: Role) -> Form {
         let roles = std::iter::once(current)
             .chain(Role::options().into_iter().filter(|role| *role != current))
             .collect::<Vec<_>>();
@@ -261,8 +309,29 @@ impl PeopleScreen {
         let input = FormItem::enumerator("Change Role", options);
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
             let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
-            if roles[*index] != current && calendar.pending().role(name).is_some() {
-                Calendar::set_role(&mut calendar, name, roles[*index]);
+            if roles[*index] != current && settings.pending().defaults().contains_key(&name) {
+                settings.send(SettingsMessage::SetDefault { name, role: roles[*index] });
+            }
+            EventScreen::back()
+        }) as Box<dyn FormSubmit>;
+        Form::flow(theme, vec![input], None, None, submit)
+    }
+
+    /// Starts with `current`, the name shown now. Saving `original` (their username) or nothing
+    /// clears the nickname; saving `current` again sends nothing.
+    fn rename(theme: &Theme, mut settings: Instance<Settings>, name: Name, current: &str, original: String) -> Form {
+        let current = current.to_string();
+        let input = FormItem::text_with_preset(
+            "Rename", &current, None, |_ctx: &mut Context, _value: String| FormValidState::Valid,
+        );
+        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
+            let [State::Text(nickname)] = states.as_slice() else { return EventScreen::back() };
+            let nickname = nickname.trim();
+            if nickname != current && settings.pending().defaults().contains_key(&name) {
+                settings.send(match nickname == original {
+                    true => SettingsMessage::ClearNickname { name },
+                    false => SettingsMessage::SetNickname { name, nickname: nickname.to_string() },
+                });
             }
             EventScreen::back()
         }) as Box<dyn FormSubmit>;
@@ -270,9 +339,9 @@ impl PeopleScreen {
     }
 
     /// Asks first. Remove closes this page and the person's page under it; Cancel only this one.
-    fn remove(mut calendar: Instance<Calendar>, name: Name, avatar: AvatarContent, username: &str) -> Flow {
+    fn remove(mut settings: Instance<Settings>, name: Name, avatar: AvatarContent, username: &str) -> Flow {
         let remove = Action::custom(move |ctx: &mut Context, theme: &Theme| {
-            Calendar::remove_member(&mut calendar, name);
+            settings.send(SettingsMessage::RemoveDefault { name });
             FormComplete::Return(Box::new(|ctx: &mut Context, theme: &Theme| {
                 EventScreen::back().run(ctx, theme)
             })).run(ctx, theme)
@@ -280,23 +349,12 @@ impl PeopleScreen {
         let items = vec![
             Display::avatar(avatar, AvatarPurpose::None),
             Display::confirmation_message(&format!("Remove {username}?")),
-            Display::instructions("They'll no longer have a role on this calendar."),
+            Display::instructions(
+                "They'll stop getting new events. Events they already have stay shared.",
+            ),
         ];
         let bumper = Bumper::double("Remove", remove, "Cancel", Action::None);
         let page = PageType::display("Remove Person", items, None, bumper, Offset::Center);
-        Flow::new(vec![Page::Static(Box::new(page))])
-    }
-
-    // DEV 6a: remove in 6b
-    /// Sends a test event into a calendar shared with this user, whatever their role there, so
-    /// the owner's `apply` decides whether it lands. It stays on the page.
-    fn send_test(mut calendar: Instance<Calendar>) -> Flow {
-        let send = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
-            Calendar::create_event(&mut calendar, crate::Event::share_test());
-        });
-        let items = vec![Display::instructions("Sends an all-day event, \"Share test\", for today.")];
-        let bumper = Bumper::custom("Send test event (dev)", send);
-        let page = PageType::display("Shared calendar (dev)", items, None, bumper, Offset::Center);
         Flow::new(vec![Page::Static(Box::new(page))])
     }
 }

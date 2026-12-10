@@ -1,10 +1,10 @@
-use chk::{Context, State};
-use chrono::{Datelike, Days, NaiveDate, NaiveTime, TimeDelta, Timelike};
+use chk::State;
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, TimeDelta, Timelike, Utc};
 use chrono_tz::Tz;
-use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
+use ramp::prism::air::Name;
 use serde::{Deserialize, Serialize};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod timing;
 pub use timing::*;
@@ -14,6 +14,10 @@ mod exception;
 pub use exception::*;
 mod role;
 pub use role::*;
+mod record;
+pub use record::*;
+mod settings;
+pub use settings::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Category {
@@ -33,10 +37,22 @@ impl Category {
     }
 }
 
+/// One entry in an event's role list. The Owner is an entry too, and this list is the only
+/// thing `EventRecord::apply` checks permissions against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Attendee {
     name: Name,
+    role: Role,
     response: Response,
+    /// Added from the Owner's People-tab defaults (their calendar is shared with them), not
+    /// invited to this one event.
+    calendar: bool,
+}
+
+impl Attendee {
+    pub fn name(&self) -> Name { self.name }
+    pub fn role(&self) -> Role { self.role }
+    pub fn response(&self) -> Response { self.response }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,6 +61,17 @@ pub enum Response {
     Accepted,
     Declined,
     Tentative,
+}
+
+impl Response {
+    pub fn label(self) -> &'static str {
+        match self {
+            Response::Pending => "Pending",
+            Response::Accepted => "Accepted",
+            Response::Declined => "Declined",
+            Response::Tentative => "Tentative",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -166,28 +193,6 @@ impl Event {
         })
     }
 
-    // DEV 6a: remove in 6b
-    /// The share harness's test event: "Share test", all day today, Personal, nothing else set.
-    pub fn share_test() -> Event {
-        let today = Timing::today();
-        Event {
-            title: "Share test".to_string(),
-            timing: Timing::AllDay { first_day: today, last_day: today },
-            location: None,
-            info: None,
-            attendees: vec![],
-            link: None,
-            recurrence: None,
-            category: Category::Personal,
-            time_proposals: vec![],
-            private: false,
-            deleted: false,
-            // Placeholders: `apply` sets both from the sender.
-            created_by: Name::orange_me(),
-            last_changed_by: Name::orange_me(),
-        }
-    }
-
     pub fn title(&self) -> &str { &self.title }
     pub fn timing(&self) -> &Timing { &self.timing }
     pub fn location(&self) -> Option<&str> { self.location.as_deref() }
@@ -200,6 +205,71 @@ impl Event {
     pub fn private(&self) -> bool { self.private }
     pub fn created_by(&self) -> Name { self.created_by }
     pub fn last_changed_by(&self) -> Name { self.last_changed_by }
+
+    /// `name`'s role on this event: their entry in the role list, the most powerful one if
+    /// the list repeats them. `None` if they're not on it.
+    pub fn role(&self, name: Name) -> Option<Role> {
+        self.attendees.iter().filter(|attendee| attendee.name == name)
+            .map(|attendee| attendee.role).max()
+    }
+
+    /// Whether `name`'s role allows every one of `actions`, as `EventRecord::apply` checks.
+    pub fn allows(&self, name: Name, actions: &[Action]) -> bool {
+        self.role(name).is_some_and(|role| actions.iter().all(|action| role.allows(*action)))
+    }
+
+    /// Whose shared calendar `name` holds this event through: the first Owner's, when every
+    /// entry for `name` came from that Owner's defaults. `None` for their own events, events
+    /// they were invited to, and events they're not on: those are in their own calendar.
+    pub fn layer(&self, name: Name) -> Option<Name> {
+        let mut entries =
+            self.attendees.iter().filter(|attendee| attendee.name == name).peekable();
+        entries.peek()?;
+        if !entries.all(|attendee| attendee.calendar) { return None; }
+        self.attendees.iter().find(|attendee| attendee.role == Role::Owner)
+            .map(|attendee| attendee.name)
+    }
+
+    /// Everyone with the Owner role.
+    pub fn owners(&self) -> BTreeSet<Name> {
+        self.attendees.iter().filter(|attendee| attendee.role == Role::Owner)
+            .map(|attendee| attendee.name).collect()
+    }
+
+    /// Whether someone with `role` may be on this event. Whoever holds an instance can read all
+    /// of it, so a role that mustn't see the event in full can't hold it: Availability sees
+    /// only busy times (step 7), and only an Owner sees a private event.
+    pub fn visible_to(&self, role: Role) -> bool {
+        match role.visibility() {
+            Visibility::Private => true,
+            Visibility::Details => !self.private,
+            Visibility::FreeBusy | Visibility::None => false,
+        }
+    }
+
+    /// Whether the event may be private: only while everyone on it is an Owner.
+    pub fn may_be_private(&self) -> bool {
+        self.attendees.iter().all(|attendee| attendee.role.visibility() == Visibility::Private)
+    }
+
+    /// Whether every occurrence has ended at `now`. A repeating event with no end never is. An
+    /// all-day event ends with its last day in the device's time zone.
+    pub fn is_over(&self, now: DateTime<Utc>) -> bool {
+        let today = now.with_timezone(&Timing::device_zone()).date_naive();
+        let ended = |timing: &Timing| match *timing {
+            Timing::AllDay { last_day, .. } => last_day < today,
+            Timing::Timed { .. } => timing.instants().is_some_and(|(_, end)| end < now),
+        };
+        let start = self.timing.start_date();
+        let Some(recurrence) = &self.recurrence else { return ended(&self.timing) };
+        let Some(last) = recurrence.last(start) else { return false };
+        // A moved occurrence can end after the last one, so each is checked too.
+        let mut moved = recurrence.exceptions().values().filter_map(|exception| match exception {
+            Exception::Changed(changes) => changes.timing(),
+            Exception::Cancelled => None,
+        });
+        self.timing.moved_to(last).is_some_and(|timing| ended(&timing)) && moved.all(ended)
+    }
 
     pub fn optional(input: &str) -> Option<String> {
         let input = input.trim();
@@ -315,6 +385,15 @@ impl Event {
         self.recurrence.as_ref().map(|recurrence| recurrence.moved(from, to))
     }
 
+    /// The exceptions of a repeating event, if its rule picks `date`. Exceptions don't change
+    /// which dates the rule picks, so a cancelled or moved occurrence still qualifies.
+    fn exceptions_on(&mut self, date: NaiveDate) -> Option<&mut BTreeMap<NaiveDate, Exception>> {
+        let start = self.timing.start_date();
+        let recurrence = self.recurrence.as_mut()?;
+        let picked = recurrence.occurs_on(date, start, recurrence.last(start));
+        picked.then_some(recurrence.exceptions_mut())
+    }
+
     /// The occurrences covering `date` in `zone`, with their original dates. Only start dates
     /// that could reach `date` are checked, not every date since the start: an occurrence ends
     /// `days` calendar days after its start date in its own zone, and zones differ by up to 26
@@ -354,378 +433,5 @@ impl Event {
             .filter(|(_, timing)| timing.covers(date, zone))
             .chain(moved)
             .collect()
-    }
-}
-
-/// One appearance of an event on a day.
-#[derive(Debug, Clone, Copy)]
-pub struct Occurrence<'a> {
-    id: EventId,
-    event: &'a Event,
-    date: NaiveDate,
-    timing: Timing,
-}
-
-impl<'a> Occurrence<'a> {
-    pub fn id(&self) -> EventId { self.id }
-    /// The series. Use `title` and `timing` for this occurrence's own values.
-    pub fn event(&self) -> &'a Event { self.event }
-    /// Its own title if it was renamed, else the series'.
-    pub fn title(&self) -> &'a str {
-        self.event.changes(self.date).and_then(Override::title).unwrap_or(&self.event.title)
-    }
-    /// The date it would normally start on, in the event's own zone. It identifies the
-    /// occurrence within its series.
-    pub fn date(&self) -> NaiveDate { self.date }
-    /// This occurrence's own timing; the event's `timing` is only the first one's.
-    pub fn timing(&self) -> &Timing { &self.timing }
-}
-
-/// Postcard encodes variants by position: only append new variants, never insert or reorder.
-/// (They were reordered once, for `CoconutCalendarV3`, which started with no data.)
-#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
-pub enum CalendarMessage {
-    CreateEvent { id: EventId, event: Box<Event> },
-    DeleteEvent { id: EventId },
-    SetTitle { id: EventId, title: String },
-    SetTiming { id: EventId, timing: Timing },
-    SetLocation { id: EventId, location: Option<String> },
-    SetInfo { id: EventId, info: Option<String> },
-    SetLink { id: EventId, link: Option<String> },
-    SetCategory { id: EventId, category: Category },
-    SetPrivate { id: EventId, private: bool },
-    SetRecurrence { id: EventId, recurrence: Option<Recurrence> },
-    CancelOccurrence { id: EventId, date: NaiveDate },
-    ChangeOccurrence { id: EventId, date: NaiveDate, changes: Override },
-    RestoreOccurrence { id: EventId, date: NaiveDate },
-    /// Adds `name`, or changes their role if they're already on the calendar.
-    SetRole { name: Name, role: Role },
-    RemoveMember { name: Name },
-}
-
-impl CalendarMessage {
-    /// The event the message changes, if it's about one.
-    fn event(&self) -> Option<EventId> {
-        match self {
-            CalendarMessage::CreateEvent { id, .. } | CalendarMessage::DeleteEvent { id }
-            | CalendarMessage::SetTitle { id, .. } | CalendarMessage::SetTiming { id, .. }
-            | CalendarMessage::SetLocation { id, .. } | CalendarMessage::SetInfo { id, .. }
-            | CalendarMessage::SetLink { id, .. } | CalendarMessage::SetCategory { id, .. }
-            | CalendarMessage::SetPrivate { id, .. } | CalendarMessage::SetRecurrence { id, .. }
-            | CalendarMessage::CancelOccurrence { id, .. }
-            | CalendarMessage::ChangeOccurrence { id, .. }
-            | CalendarMessage::RestoreOccurrence { id, .. } => Some(*id),
-            CalendarMessage::SetRole { .. } | CalendarMessage::RemoveMember { .. } => None,
-        }
-    }
-}
-
-/// The one AIR record per identity. Deleting only marks an event; AIR never erases data.
-/// `members` always holds `creator` as an Owner.
-#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
-pub struct Calendar {
-    events: BTreeMap<EventId, Event>,
-    creator: Name,
-    members: BTreeMap<Name, Role>,
-}
-
-impl Calendar {
-    /// The location is `hash((), signer)`, so this returns the existing calendar if there is one.
-    pub fn open(ctx: &mut Context) -> Instance<Calendar> {
-        ctx.air.instances::<Calendar>().create(())
-    }
-
-    pub fn create_event(calendar: &mut Instance<Calendar>, event: Event) {
-        let id = EventId::random();
-        calendar.send(CalendarMessage::CreateEvent { id, event: Box::new(event) });
-    }
-
-    pub fn delete_event(calendar: &mut Instance<Calendar>, id: EventId) {
-        calendar.send(CalendarMessage::DeleteEvent { id });
-    }
-
-    pub fn set_title(calendar: &mut Instance<Calendar>, id: EventId, title: String) {
-        calendar.send(CalendarMessage::SetTitle { id, title });
-    }
-
-    pub fn set_timing(calendar: &mut Instance<Calendar>, id: EventId, timing: Timing) {
-        calendar.send(CalendarMessage::SetTiming { id, timing });
-    }
-
-    pub fn set_location(calendar: &mut Instance<Calendar>, id: EventId, location: Option<String>) {
-        calendar.send(CalendarMessage::SetLocation { id, location });
-    }
-
-    pub fn set_info(calendar: &mut Instance<Calendar>, id: EventId, info: Option<String>) {
-        calendar.send(CalendarMessage::SetInfo { id, info });
-    }
-
-    pub fn set_link(calendar: &mut Instance<Calendar>, id: EventId, link: Option<String>) {
-        calendar.send(CalendarMessage::SetLink { id, link });
-    }
-
-    pub fn set_category(calendar: &mut Instance<Calendar>, id: EventId, category: Category) {
-        calendar.send(CalendarMessage::SetCategory { id, category });
-    }
-
-    pub fn set_private(calendar: &mut Instance<Calendar>, id: EventId, private: bool) {
-        calendar.send(CalendarMessage::SetPrivate { id, private });
-    }
-
-    /// `None` stops the event repeating.
-    pub fn set_recurrence(calendar: &mut Instance<Calendar>, id: EventId, recurrence: Option<Recurrence>) {
-        calendar.send(CalendarMessage::SetRecurrence { id, recurrence });
-    }
-
-    /// Cancels one occurrence for good, identified by its original date `date`.
-    pub fn cancel_occurrence(calendar: &mut Instance<Calendar>, id: EventId, date: NaiveDate) {
-        calendar.send(CalendarMessage::CancelOccurrence { id, date });
-    }
-
-    /// Replaces the occurrence's changes with `changes`.
-    pub fn change_occurrence(calendar: &mut Instance<Calendar>, id: EventId, date: NaiveDate, changes: Override) {
-        calendar.send(CalendarMessage::ChangeOccurrence { id, date, changes });
-    }
-
-    /// Removes the occurrence's changes, so it matches the series again.
-    pub fn restore_occurrence(calendar: &mut Instance<Calendar>, id: EventId, date: NaiveDate) {
-        calendar.send(CalendarMessage::RestoreOccurrence { id, date });
-    }
-
-    /// Adds `name` with `role`, or changes their role. The creator's role can't change.
-    pub fn set_role(calendar: &mut Instance<Calendar>, name: Name, role: Role) {
-        calendar.send(CalendarMessage::SetRole { name, role });
-    }
-
-    /// The creator can't be removed.
-    pub fn remove_member(calendar: &mut Instance<Calendar>, name: Name) {
-        calendar.send(CalendarMessage::RemoveMember { name });
-    }
-
-    pub fn creator(&self) -> Name { self.creator }
-    /// Everyone with a role, the creator included.
-    pub fn members(&self) -> &BTreeMap<Name, Role> { &self.members }
-    pub fn role(&self, name: Name) -> Option<Role> { self.members.get(&name).copied() }
-
-    /// `None` if there's no such event or it was deleted.
-    pub fn event(&self, id: EventId) -> Option<&Event> {
-        self.events.get(&id).filter(|event| !event.deleted)
-    }
-
-    // DEV 6a: remove in 6b
-    /// How many events aren't deleted.
-    pub fn event_count(&self) -> usize { self.events.values().filter(|event| !event.deleted).count() }
-
-    /// Occurrences on `date` in the viewer's time zone `zone`, including every occurrence of a
-    /// repeating event that covers it: all-day ones first, then by start.
-    pub fn on(&self, date: NaiveDate, zone: Tz) -> Vec<Occurrence<'_>> {
-        let mut occurrences = self.events.iter()
-            .filter(|(_, event)| !event.deleted)
-            .flat_map(|(id, event)| {
-                event.covering(date, zone).into_iter().map(|(original, timing)| {
-                    Occurrence { id: *id, event, date: original, timing }
-                })
-            })
-            .collect::<Vec<_>>();
-        occurrences.sort_by_key(|occurrence| occurrence.timing.instants().map(|(start, _)| start));
-        occurrences
-    }
-
-    /// What `message` needs the sender's role to allow. Creating a private event also needs
-    /// `Privacy`. Changing or restoring an occurrence needs one action per field it sets or
-    /// clears. Empty (so it's ignored) for restoring an occurrence that wasn't changed, or a
-    /// change that sets nothing.
-    fn actions(&self, message: &CalendarMessage) -> Vec<Action> {
-        let action = match message {
-            CalendarMessage::CreateEvent { event, .. } if event.private => {
-                return vec![Action::Create, Action::Privacy];
-            }
-            CalendarMessage::CreateEvent { .. } => Action::Create,
-            CalendarMessage::DeleteEvent { .. } | CalendarMessage::CancelOccurrence { .. } => {
-                Action::Delete
-            }
-            CalendarMessage::SetTitle { .. } => Action::Title,
-            CalendarMessage::SetTiming { .. } => Action::Time,
-            CalendarMessage::SetLocation { .. } => Action::Location,
-            CalendarMessage::SetInfo { .. } => Action::Info,
-            CalendarMessage::SetLink { .. } => Action::Link,
-            CalendarMessage::SetCategory { .. } => Action::Category,
-            CalendarMessage::SetPrivate { .. } => Action::Privacy,
-            CalendarMessage::SetRecurrence { .. } => Action::Recurrence,
-            CalendarMessage::ChangeOccurrence { changes, .. } => return changes.actions(),
-            CalendarMessage::RestoreOccurrence { id, date } => {
-                let event = self.events.get(id);
-                return event.and_then(|event| event.changes(*date)).map(Override::actions)
-                    .unwrap_or_default();
-            }
-            CalendarMessage::SetRole { .. } | CalendarMessage::RemoveMember { .. } => {
-                Action::Members
-            }
-        };
-        vec![action]
-    }
-
-    /// Applies a message `apply` has already checked. `signer` sent it.
-    fn change(&mut self, message: CalendarMessage, signer: Name) {
-        match message {
-            CalendarMessage::CreateEvent { id, event } => {
-                if event.title.trim().is_empty() || !event.timing.is_valid() { return; }
-                let recurrence = event.recurrence.clone().map(Recurrence::normalised);
-                if let Some(recurrence) = &recurrence
-                    && (!recurrence.is_valid(&event.timing)
-                        || !recurrence.exceptions().is_empty()) {
-                    return;
-                }
-                let event = Event {
-                    title: event.title.trim().to_string(),
-                    attendees: vec![],
-                    location: event.location.as_deref().and_then(Event::optional),
-                    info: event.info.as_deref().and_then(Event::optional),
-                    link: event.link.as_deref().and_then(Event::optional),
-                    recurrence,
-                    time_proposals: vec![],
-                    deleted: false,
-                    created_by: signer,
-                    last_changed_by: signer,
-                    ..*event
-                };
-                self.events.entry(id).or_insert(event);
-            }
-            CalendarMessage::DeleteEvent { id } => {
-                if let Some(event) = self.events.get_mut(&id) { event.deleted = true; }
-            }
-            CalendarMessage::SetTitle { id, title } => {
-                if let Some(event) = self.editable(id)
-                    && let Some(title) = Event::optional(&title) {
-                    event.title = title;
-                }
-            }
-            CalendarMessage::SetTiming { id, timing } => {
-                if let Some(event) = self.editable(id) && timing.is_valid() {
-                    // Keep the repeat rule meaningful if the start date moves. If it no longer
-                    // fits (an `until` before the new start), the whole message is ignored.
-                    let recurrence = event.retimed(&timing);
-                    if recurrence.as_ref().is_some_and(|recurrence| !recurrence.is_valid(&timing)) {
-                        return;
-                    }
-                    // Single changes the new rule no longer picks are dropped.
-                    event.recurrence = recurrence.map(|recurrence| {
-                        recurrence.pruned(timing.start_date())
-                    });
-                    event.timing = timing;
-                    event.time_proposals.clear();
-                }
-            }
-            CalendarMessage::SetLocation { id, location } => {
-                if let Some(event) = self.editable(id) {
-                    event.location = location.as_deref().and_then(Event::optional);
-                }
-            }
-            CalendarMessage::SetInfo { id, info } => {
-                if let Some(event) = self.editable(id) {
-                    event.info = info.as_deref().and_then(Event::optional);
-                }
-            }
-            CalendarMessage::SetLink { id, link } => {
-                if let Some(event) = self.editable(id) {
-                    event.link = link.as_deref().and_then(Event::optional);
-                }
-            }
-            CalendarMessage::SetCategory { id, category } => {
-                if let Some(event) = self.editable(id) { event.category = category; }
-            }
-            CalendarMessage::SetPrivate { id, private } => {
-                if let Some(event) = self.editable(id) { event.private = private; }
-            }
-            CalendarMessage::SetRecurrence { id, recurrence } => {
-                let Some(event) = self.editable(id) else { return };
-                let Some(mut recurrence) = recurrence else {
-                    event.recurrence = None;
-                    return;
-                };
-                // Exceptions only change through their own messages, so the event's own are kept
-                // and any sent here are ignored.
-                let exceptions = event.recurrence.as_ref()
-                    .map(|current| current.exceptions().clone()).unwrap_or_default();
-                *recurrence.exceptions_mut() = exceptions;
-                let recurrence = recurrence.normalised();
-                if recurrence.is_valid(&event.timing) {
-                    // Single changes the new rule no longer picks are dropped.
-                    event.recurrence = Some(recurrence.pruned(event.timing.start_date()));
-                }
-            }
-            CalendarMessage::CancelOccurrence { id, date } => {
-                if let Some(exceptions) = self.exceptions(id, date) {
-                    exceptions.insert(date, Exception::Cancelled);
-                }
-            }
-            CalendarMessage::ChangeOccurrence { id, date, changes } => {
-                // Cancelling is permanent, so a cancelled occurrence can't be changed.
-                if let Some(changes) = changes.normalised()
-                    && let Some(exceptions) = self.exceptions(id, date)
-                    && exceptions.get(&date) != Some(&Exception::Cancelled) {
-                    exceptions.insert(date, Exception::Changed(changes));
-                }
-            }
-            CalendarMessage::RestoreOccurrence { id, date } => {
-                if let Some(exceptions) = self.exceptions(id, date)
-                    && matches!(exceptions.get(&date), Some(Exception::Changed(_))) {
-                    exceptions.remove(&date);
-                }
-            }
-            CalendarMessage::SetRole { name, role } => {
-                if name != self.creator { self.members.insert(name, role); }
-            }
-            CalendarMessage::RemoveMember { name } => {
-                if name != self.creator { self.members.remove(&name); }
-            }
-        }
-    }
-
-    /// The event an edit message may change: it exists and isn't deleted.
-    fn editable(&mut self, id: EventId) -> Option<&mut Event> {
-        self.events.get_mut(&id).filter(|event| !event.deleted)
-    }
-
-    /// The exceptions of a repeating event, if its rule picks `date`. Exceptions don't change
-    /// which dates the rule picks, so a cancelled or moved occurrence still qualifies.
-    fn exceptions(&mut self, id: EventId, date: NaiveDate) -> Option<&mut BTreeMap<NaiveDate, Exception>> {
-        let event = self.editable(id)?;
-        let start = event.timing.start_date();
-        let recurrence = event.recurrence.as_mut()?;
-        let picked = recurrence.occurs_on(date, start, recurrence.last(start));
-        picked.then_some(recurrence.exceptions_mut())
-    }
-}
-
-impl Contract for Calendar {
-    type Init = ();
-    type Message = CalendarMessage;
-    type Result = ();
-
-    fn id() -> Id { Id::hash("CoconutCalendarV4") }
-
-    fn init(_init: (), metadata: Metadata) -> Self {
-        let creator = metadata.signer;
-        let members = BTreeMap::from([(creator, Role::Owner)]);
-        Calendar { events: BTreeMap::new(), creator, members }
-    }
-
-    /// AIR checked the signature, so `metadata.signer` is the sender. Their role must allow
-    /// every action the message needs, or it's ignored whole.
-    fn apply(&mut self, message: CalendarMessage, metadata: Metadata) {
-        let signer = metadata.signer;
-        let Some(role) = self.role(signer) else { return };
-        let actions = self.actions(&message);
-        if actions.is_empty() || !actions.into_iter().all(|action| role.allows(action)) { return; }
-        // The event as it was, so `last_changed_by` only moves if the message changed it.
-        let id = message.event();
-        let before = id.and_then(|id| self.events.get(&id).cloned());
-        self.change(message, signer);
-        if let (Some(id), Some(before)) = (id, before)
-            && let Some(event) = self.events.get_mut(&id)
-            && *event != before {
-            event.last_changed_by = signer;
-        }
     }
 }

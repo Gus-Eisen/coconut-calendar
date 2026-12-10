@@ -9,7 +9,7 @@ use ramp::prism::air::Instance;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Calendar, Event, EventId, Recurrence, Repeat, Timing};
+use crate::{Event, EventMessage, EventRecord, Recurrence, Repeat, Timing};
 
 use super::{DayScreen, EventScreen};
 use super::detail::Scope;
@@ -21,7 +21,7 @@ impl ChangeTime {
     /// For the whole series, the times are the first occurrence's, and its start can't move
     /// past the repeat's Until. One occurrence starts from its own times and can move to any
     /// date the form allows, even past Until.
-    pub fn picker(theme: &Theme, calendar: Instance<Calendar>, id: EventId, series: &Event, scope: Scope) -> Form {
+    pub fn picker(theme: &Theme, record: Instance<EventRecord>, series: &Event, scope: Scope) -> Form {
         let (current, latest) = match scope {
             Scope::Series => {
                 (*series.timing(), series.recurrence().and_then(|recurrence| recurrence.until()))
@@ -31,13 +31,11 @@ impl ChangeTime {
         let series_now = series.clone();
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
             let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
-            let (index, calendar, series) = (*index, calendar.clone(), series_now.clone());
+            let (index, record, series) = (*index, record.clone(), series_now.clone());
             FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
                 let times = FormTimes { latest, ..FormTimes::default() };
                 let times = Rc::new(RefCell::new(times));
-                let edit = Edit {
-                    calendar: calendar.clone(), id, series: series.clone(), scope, current,
-                };
+                let edit = Edit { record: record.clone(), series: series.clone(), scope, current };
                 // Timed steps use the event's own zone; an all-day event has none, so it becomes
                 // timed in the device's. The step titles don't name the zone (chk cuts long
                 // titles short); the review does.
@@ -78,7 +76,7 @@ impl ChangeTime {
     /// about single changes the new time drops. If the steps fail their checks, the review
     /// says to go back and Continue does nothing: the review is the last page, so chk stays.
     fn flow(theme: &Theme, edit: Edit, zone: Tz, steps: Vec<FormItem>, width: f32) -> Form {
-        let Edit { mut calendar, id, series, scope, current } = edit;
+        let Edit { mut record, series, scope, current } = edit;
         let review_theme = theme.clone();
         let review = move |states: &Vec<State>| {
             let Some(new) = Timing::from_states(states, zone) else {
@@ -99,9 +97,9 @@ impl ChangeTime {
             let Some(timing) = Timing::from_states(states, zone) else { return FormComplete::None };
             match scope {
                 _ if timing == current => {}
-                Scope::Series => Calendar::set_timing(&mut calendar, id, timing),
+                Scope::Series => { record.send(EventMessage::SetTiming { timing }); }
                 Scope::Occurrence(date) => {
-                    EventScreen::change(&mut calendar, id, date, |changes, series| {
+                    EventScreen::change(&mut record, date, |changes, series| {
                         changes.set_timing(timing, series.series_timing(date))
                     })
                 }
@@ -148,7 +146,7 @@ impl ChangeTime {
 /// in the past for a series that started earlier.
 pub struct ChangeRepeat;
 impl ChangeRepeat {
-    pub fn form(theme: &Theme, mut calendar: Instance<Calendar>, id: EventId, event: &Event, width: f32) -> Form {
+    pub fn form(theme: &Theme, mut record: Instance<EventRecord>, event: &Event, width: f32) -> Form {
         // Compared without exceptions, as the form's rule never has any.
         let current = event.recurrence().map(Recurrence::rule);
         let start = event.timing().start_date();
@@ -171,7 +169,7 @@ impl ChangeRepeat {
         };
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
             let new = Recurrence::from_states(states, start, earliest);
-            if new != current { Calendar::set_recurrence(&mut calendar, id, new); }
+            if new != current { record.send(EventMessage::SetRecurrence { recurrence: new }); }
             EventScreen::back()
         }) as Box<dyn FormSubmit>;
         let steps = FormTimes::repeat_steps(times, true);
@@ -368,8 +366,7 @@ impl FormTimes {
 /// What a Change time flow edits, and the timing it starts from.
 #[derive(Clone)]
 struct Edit {
-    calendar: Instance<Calendar>,
-    id: EventId,
+    record: Instance<EventRecord>,
     series: Event,
     scope: Scope,
     current: Timing,

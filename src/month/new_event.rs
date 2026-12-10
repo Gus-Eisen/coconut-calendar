@@ -8,7 +8,7 @@ use ramp::prism::air::Instance;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Calendar, Category, Event, Timing};
+use crate::{Category, Event, EventRecord, Settings, Timing};
 
 use super::DayScreen;
 use super::schedule::{ChangeRepeat, ChangeTime, FormTimes};
@@ -55,12 +55,12 @@ impl NewEvent {
     /// chk's Return pops the picker and pushes the form, so Back and Done go to the page the
     /// picker was opened from (the month, or a Day view). From a Day view, `day` is that day:
     /// the forms skip Date / First Day and start on it.
-    pub fn picker(theme: &Theme, calendar: Instance<Calendar>, day: Option<NaiveDate>) -> Form {
+    pub fn picker(theme: &Theme, settings: Instance<Settings>, day: Option<NaiveDate>) -> Form {
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
             let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
-            let (kind, calendar) = (EventKind::options()[*index], calendar.clone());
+            let (kind, settings) = (EventKind::options()[*index], settings.clone());
             FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
-                let form = Self::form(theme, calendar.clone(), kind, day, ctx.window.area().size.0);
+                let form = Self::form(theme, settings.clone(), kind, day, ctx.window.area().size.0);
                 Flow::from_form(form).build(ctx, theme)(ctx, theme)
             }))
         }) as Box<dyn FormSubmit>;
@@ -72,7 +72,7 @@ impl NewEvent {
     /// One kind's form: Start Time and End Time, or Last Day for an all-day kind, after Date /
     /// First Day; a repeating kind adds Repeats, Every, Until and Times. With `day`, there's no
     /// Date / First Day step.
-    fn form(theme: &Theme, calendar: Instance<Calendar>, kind: EventKind, day: Option<NaiveDate>, width: f32) -> Form {
+    fn form(theme: &Theme, settings: Instance<Settings>, kind: EventKind, day: Option<NaiveDate>, width: f32) -> Form {
         let review_theme = theme.clone();
         let review = move |states: &Vec<State>| match Event::from_states(states, day) {
             Some(event) => Self::review(&event, &review_theme, width),
@@ -127,14 +127,15 @@ impl NewEvent {
         // chk cuts long titles short, so every new-event review has the same short title.
         let title = if kind.all_day() { "New All-Day Event" } else { "New Event" };
         let review = Review::new("New Event Review", review);
-        Self::flow(theme, calendar, day, timing, review, Success::new(title, success))
+        Self::flow(theme, settings, day, timing, review, Success::new(title, success))
     }
 
     /// Puts the steps every kind shares around `timing`, so `Event::from_states` can read either.
-    fn flow(theme: &Theme, mut calendar: Instance<Calendar>, day: Option<NaiveDate>, timing: Vec<FormItem>, review: Review, success: Success) -> Form {
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
+    /// Submit makes the event's own instance and shares it with the People tab's defaults.
+    fn flow(theme: &Theme, settings: Instance<Settings>, day: Option<NaiveDate>, timing: Vec<FormItem>, review: Review, success: Success) -> Form {
+        let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
             if let Some(event) = Event::from_states(states, day) {
-                Calendar::create_event(&mut calendar, event);
+                EventRecord::create(ctx, &settings, event);
             }
             FormComplete::None
         }) as Box<dyn FormSubmit>;

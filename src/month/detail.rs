@@ -1,14 +1,15 @@
 use chk::{
     Action, ActionItem, Bumper, Context, Display, Flow, Form, FormComplete, FormItem, FormSubmit,
-    FormValidState, Icons, Offset, Page, PageType, State, TableItem, Theme, Watch,
+    FlowBuilder, FormValidState, Icons, Offset, Page, PageType, State, TableItem, Theme, Watch,
 };
 use chrono::NaiveDate;
 use chrono_tz::Tz;
 use ramp::prism::air::Instance;
 
-use crate::{Calendar, Category, Event, EventId, Exception, Override, Timing};
+use crate::{Category, Event, EventMessage, EventRecord, Exception, Override, Settings, Timing};
 
 use super::{DayScreen, PeopleScreen};
+use super::attendees::AttendeesScreen;
 use super::schedule::{ChangeRepeat, ChangeTime};
 
 /// What an edit applies to: the whole series, or one occurrence by its original date.
@@ -21,17 +22,22 @@ pub enum Scope {
 /// One event's detail page and the flows that edit it.
 pub struct EventScreen;
 impl EventScreen {
-    /// Rebuilds after every change to the calendar, so it always shows the latest values. `date`
+    /// Rebuilds after every change to the event, so it always shows the latest values. `date`
     /// is the original date of the tapped occurrence, and the page shows that occurrence's own
     /// values. If an edit to the series means there's no longer an occurrence on `date`, it
-    /// shows the first one.
-    pub fn flow(calendar: Instance<Calendar>, id: EventId, date: NaiveDate) -> Flow {
+    /// shows the first one. Only the buttons this user's role on the event allows show.
+    pub fn flow(record: Instance<EventRecord>, settings: &Instance<Settings>, date: NaiveDate) -> Flow {
+        let settings = settings.clone();
         Flow::new(vec![Page::watching(
-            Watch::contract(calendar),
-            move |ctx: &mut Context, theme: &Theme, calendar: Instance<Calendar>| {
-                let Some(series) = calendar.pending().event(id).cloned() else {
-                    return Self::gone("This event was deleted.");
+            Watch::contract(record),
+            move |ctx: &mut Context, theme: &Theme, record: Instance<EventRecord>| {
+                let (series, replaced) = {
+                    let state = record.pending();
+                    (state.event().cloned(), state.replaced())
                 };
+                // A re-key moved the event to an instance this page doesn't follow.
+                if replaced { return Self::gone("This event was cancelled."); }
+                let Some(series) = series else { return Self::gone("This event was deleted.") };
                 if series.exception(date) == Some(&Exception::Cancelled) {
                     return Self::gone("This occurrence was cancelled.");
                 }
@@ -43,16 +49,17 @@ impl EventScreen {
                 let event = series.effective(date).unwrap_or_else(|| series.clone());
                 let changed = series.changes(date).is_some();
 
-                let header_edit = Self::edit(theme, &calendar, id, date, &series);
+                let header_edit = Self::edit(theme, &record, date, &series);
                 let width = ctx.window.area().size.0;
-                let actions =
-                    Self::actions(theme, &calendar, id, date, &series, header_edit.clone(), width);
+                let me = ctx.air.me();
+                let edit = header_edit.clone();
+                let actions = Self::actions(ctx, theme, &record, &settings, date, &series, edit);
                 let people = [
                     ("Created by", series.created_by()),
                     ("Last changed by", series.last_changed_by()),
                 ]
                     .map(|(label, name)| {
-                        let (_, username) = PeopleScreen::person(ctx, name);
+                        let (_, username) = PeopleScreen::person(ctx, &settings, name);
                         TableItem::new(label, &DayScreen::fit_label(theme, width, &username, true))
                     });
                 let rows = Self::rows(&series, &event, date, changed, theme, width).into_iter()
@@ -63,11 +70,12 @@ impl EventScreen {
                 });
                 let header = Box::new(move |_ctx: &mut Context, _theme: &Theme| {
                     header_edit.clone()
-                });
+                }) as Box<dyn FlowBuilder>;
+                let editable = series.allows(me, &Self::details());
                 PageType::display(
                     event.title(),
                     changed_line.into_iter().chain([table]).collect(),
-                    Some((Icons::Edit, header)),
+                    editable.then_some((Icons::Edit, header)),
                     Bumper::None,
                     Offset::Start,
                 )
@@ -103,11 +111,22 @@ impl EventScreen {
     /// after Delete.
     pub fn back() -> FormComplete { FormComplete::Return(Box::new(|_: &mut Context, _: &Theme| {})) }
 
+    /// Ends the `flows` topmost flows (at least one), each `Return` closing one and then
+    /// running the next.
+    pub fn back_by(flows: usize) -> FormComplete {
+        match flows {
+            0 | 1 => Self::back(),
+            flows => FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
+                Self::back_by(flows - 1).run(ctx, theme)
+            })),
+        }
+    }
+
     /// Sends the occurrence's changes with `edit` applied, starting from its current ones.
     /// `edit` also gets the series, whose values mean "same as the series". If nothing is left
     /// that differs, it restores the occurrence instead. A cancelled occurrence is left alone.
-    pub fn change(calendar: &mut Instance<Calendar>, id: EventId, date: NaiveDate, edit: impl FnOnce(&mut Override, &Event)) {
-        let Some(series) = calendar.pending().event(id).cloned() else { return };
+    pub fn change(record: &mut Instance<EventRecord>, date: NaiveDate, edit: impl FnOnce(&mut Override, &Event)) {
+        let Some(series) = record.pending().event().cloned() else { return };
         let current = match series.exception(date) {
             Some(Exception::Cancelled) => return,
             Some(Exception::Changed(changes)) => Some(changes.clone()),
@@ -116,9 +135,9 @@ impl EventScreen {
         let mut changes = current.clone().unwrap_or_default();
         edit(&mut changes, &series);
         if changes.is_empty() && current.is_some() {
-            Calendar::restore_occurrence(calendar, id, date);
+            record.send(EventMessage::RestoreOccurrence { date });
         } else if !changes.is_empty() && current.as_ref() != Some(&changes) {
-            Calendar::change_occurrence(calendar, id, date, changes);
+            record.send(EventMessage::ChangeOccurrence { date, changes });
         }
     }
 
@@ -149,43 +168,60 @@ impl EventScreen {
         }).collect()
     }
 
-    /// The detail page's buttons. `edit` is the Edit details flow, shared with the header icon;
-    /// Restore shows only when this occurrence was changed.
+    /// The detail page's buttons, each only if this user's role on the event allows what
+    /// it sends, as `EventRecord::apply` checks. `edit` is the Edit details flow, shared with
+    /// the header icon; Restore shows only when this occurrence was changed. Attendees always
+    /// shows: everyone on an event can read its list.
     fn actions(
-        theme: &Theme, calendar: &Instance<Calendar>, id: EventId, date: NaiveDate, series: &Event,
-        edit: Flow, width: f32,
+        ctx: &Context, theme: &Theme, record: &Instance<EventRecord>, settings: &Instance<Settings>,
+        date: NaiveDate, series: &Event, edit: Flow,
     ) -> Vec<ActionItem> {
-        let changed = series.changes(date).is_some();
+        let (me, width) = (ctx.air.me(), ctx.window.area().size.0);
+        let can = |actions: &[crate::Action]| series.allows(me, actions);
         let time = |scope: Scope| {
-            let (calendar, series) = (calendar.clone(), series.clone());
+            let (record, series) = (record.clone(), series.clone());
             Self::open(move |theme: &Theme| {
-                ChangeTime::picker(theme, calendar.clone(), id, &series, scope)
+                ChangeTime::picker(theme, record.clone(), &series, scope)
             })
         };
         let time =
             Self::scoped(theme, series, date, time(Scope::Occurrence(date)), time(Scope::Series));
-        let forms = [
-            ("Change repeat", ChangeRepeat::form(theme, calendar.clone(), id, series, width)),
-            ("Change category", Self::category(theme, calendar.clone(), id, series)),
-            ("Change privacy", Self::privacy(theme, calendar.clone(), id, series)),
-        ];
-        let mut restoring = calendar.clone();
+        let repeat = Flow::from_form(ChangeRepeat::form(theme, record.clone(), series, width));
+        let category = Flow::from_form(Self::category(theme, record.clone(), series));
+        let privacy = Self::privacy(theme, record.clone(), series);
+        let mut restoring = record.clone();
         let restore = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
-            Calendar::restore_occurrence(&mut restoring, id, date)
+            restoring.send(EventMessage::RestoreOccurrence { date });
         });
+        let restorable = series.changes(date).is_some_and(|changes| can(&changes.actions()));
         [
-            ActionItem::new(Action::flow(edit), "Edit details", Icons::Edit),
-            ActionItem::new(time, "Change time", Icons::Edit),
+            (can(&Self::details()), Action::flow(edit), "Edit details", Icons::Edit),
+            (can(&[crate::Action::Time]), time, "Change time", Icons::Edit),
+            (can(&[crate::Action::Recurrence]), Action::flow(repeat), "Change repeat", Icons::Edit),
+            (
+                can(&[crate::Action::Category]), Action::flow(category), "Change category",
+                Icons::Edit,
+            ),
+            (can(&[crate::Action::Privacy]), Action::flow(privacy), "Change privacy", Icons::Edit),
+            (restorable, restore, "Restore", Icons::Back),
+            (
+                true, Action::flow(AttendeesScreen::flow(record.clone(), settings)), "Attendees",
+                Icons::Group,
+            ),
+            (
+                can(&[crate::Action::Delete]), Self::delete(theme, record, date, series), "Delete",
+                Icons::Delete,
+            ),
         ]
             .into_iter()
-            .chain(forms.into_iter().map(|(label, form)| {
-                ActionItem::new(Action::flow(Flow::from_form(form)), label, Icons::Edit)
-            }))
-            .chain(changed.then(|| ActionItem::new(restore, "Restore", Icons::Back)))
-            .chain([ActionItem::new(
-                Self::delete(theme, calendar, id, date, series), "Delete", Icons::Delete,
-            )])
+            .filter(|(shown, ..)| *shown)
+            .map(|(_, action, label, icon)| ActionItem::new(action, label, icon))
             .collect()
+    }
+
+    /// What Edit details may send, for both the series and one occurrence.
+    fn details() -> [crate::Action; 4] {
+        [crate::Action::Title, crate::Action::Location, crate::Action::Info, crate::Action::Link]
     }
 
     /// The page once there's nothing left to show.
@@ -238,38 +274,38 @@ impl EventScreen {
 
     /// Edit details, as a flow because the header's edit icon opens it too: the scope step
     /// first on a repeating event.
-    fn edit(theme: &Theme, calendar: &Instance<Calendar>, id: EventId, date: NaiveDate, series: &Event) -> Flow {
+    fn edit(theme: &Theme, record: &Instance<EventRecord>, date: NaiveDate, series: &Event) -> Flow {
         let whole = {
-            let (calendar, series) = (calendar.clone(), series.clone());
-            Self::open(move |theme: &Theme| Self::edit_details(theme, calendar.clone(), id, &series))
+            let (record, series) = (record.clone(), series.clone());
+            Self::open(move |theme: &Theme| Self::edit_details(theme, record.clone(), &series))
         };
         let this = {
-            let (calendar, series) = (calendar.clone(), series.clone());
+            let (record, series) = (record.clone(), series.clone());
             Self::open(move |theme: &Theme| {
-                Self::edit_occurrence(theme, calendar.clone(), id, date, &series)
+                Self::edit_occurrence(theme, record.clone(), date, &series)
             })
         };
         match series.recurrence() {
             Some(_) => Self::scope(theme, date, this, whole),
-            None => Flow::from_form(Self::edit_details(theme, calendar.clone(), id, series)),
+            None => Flow::from_form(Self::edit_details(theme, record.clone(), series)),
         }
     }
 
     /// Delete. Whole series deletes the event at once; This occurrence opens the Cancel
     /// Occurrence review first, because cancelling can't be undone. Both end on the day screen.
-    fn delete(theme: &Theme, calendar: &Instance<Calendar>, id: EventId, date: NaiveDate, series: &Event) -> Action {
+    fn delete(theme: &Theme, record: &Instance<EventRecord>, date: NaiveDate, series: &Event) -> Action {
         let whole = {
-            let mut calendar = calendar.clone();
+            let mut record = record.clone();
             move |ctx: &mut Context, theme: &Theme| {
-                Calendar::delete_event(&mut calendar, id);
+                record.send(EventMessage::Delete);
                 Self::back().run(ctx, theme);
             }
         };
         let this = {
-            let (calendar, series) = (calendar.clone(), series.clone());
+            let (record, series) = (record.clone(), series.clone());
             move |ctx: &mut Context, theme: &Theme| {
                 let width = ctx.window.area().size.0;
-                let flow = Self::cancel(theme, calendar.clone(), id, date, &series, width);
+                let flow = Self::cancel(theme, record.clone(), date, &series, width);
                 flow.clone().build(ctx, theme)(ctx, theme)
             }
         };
@@ -278,7 +314,7 @@ impl EventScreen {
 
     /// The Cancel Occurrence review: the occurrence's time and a warning. Continue cancels it
     /// and returns to the day screen.
-    fn cancel(theme: &Theme, mut calendar: Instance<Calendar>, id: EventId, date: NaiveDate, series: &Event, width: f32) -> Flow {
+    fn cancel(theme: &Theme, mut record: Instance<EventRecord>, date: NaiveDate, series: &Event, width: f32) -> Flow {
         let timing = series.occurrence(date).unwrap_or(*series.timing());
         let when = Self::when(&timing, Timing::device_zone());
         let when = DayScreen::fit_label(theme, width, &when, true);
@@ -293,7 +329,7 @@ impl EventScreen {
             ]
         };
         let submit = Box::new(move |_ctx: &mut Context, _states: &Vec<State>| {
-            Calendar::cancel_occurrence(&mut calendar, id, date);
+            record.send(EventMessage::CancelOccurrence { date });
             // Closes the review, then the detail page under it.
             FormComplete::Return(Box::new(|ctx: &mut Context, theme: &Theme| {
                 Self::back().run(ctx, theme)
@@ -304,28 +340,27 @@ impl EventScreen {
     }
 
     /// Save sends one message per field that changed, comparing after trimming.
-    fn edit_details(theme: &Theme, mut calendar: Instance<Calendar>, id: EventId, event: &Event) -> Form {
+    fn edit_details(theme: &Theme, mut record: Instance<EventRecord>, event: &Event) -> Form {
         Self::details_page(theme, event, move |title, location, info, link| {
             // Compare against the live event so updates received while editing are considered.
-            let Some(event) = calendar.pending().event(id).cloned() else { return };
-            if title != event.title() { Calendar::set_title(&mut calendar, id, title); }
-            let optional = [
-                (location, event.location(), Calendar::set_location as fn(&mut _, _, _)),
-                (info, event.info(), Calendar::set_info),
-                (link, event.link(), Calendar::set_link),
+            let Some(event) = record.pending().event().cloned() else { return };
+            let messages = [
+                (title != event.title()).then_some(EventMessage::SetTitle { title }),
+                (location.as_deref() != event.location())
+                    .then_some(EventMessage::SetLocation { location }),
+                (info.as_deref() != event.info()).then_some(EventMessage::SetInfo { info }),
+                (link.as_deref() != event.link()).then_some(EventMessage::SetLink { link }),
             ];
-            for (new, old, set) in optional {
-                if new.as_deref() != old { set(&mut calendar, id, new); }
-            }
+            for message in messages.into_iter().flatten() { record.send(message); }
         })
     }
 
     /// Edit details for one occurrence: filled with its own values. Save sends them as one
     /// `change_occurrence`; a field equal to the series' is stored as "same as the series".
-    fn edit_occurrence(theme: &Theme, mut calendar: Instance<Calendar>, id: EventId, date: NaiveDate, series: &Event) -> Form {
+    fn edit_occurrence(theme: &Theme, mut record: Instance<EventRecord>, date: NaiveDate, series: &Event) -> Form {
         let event = series.effective(date).unwrap_or_else(|| series.clone());
         Self::details_page(theme, &event, move |title, location, info, link| {
-            Self::change(&mut calendar, id, date, |changes, series| {
+            Self::change(&mut record, date, |changes, series| {
                 changes.set_title(title, series.title());
                 changes.set_location(location, series.location());
                 changes.set_info(info, series.info());
@@ -379,20 +414,29 @@ impl EventScreen {
         Form::page("Edit Event", items, vec![], submit)
     }
 
-    fn category(theme: &Theme, mut calendar: Instance<Calendar>, id: EventId, event: &Event) -> Form {
+    fn category(theme: &Theme, mut record: Instance<EventRecord>, event: &Event) -> Form {
         let categories = Category::options();
         // `options` lists every category, so `position` always finds it.
         let current = categories.iter().position(|category| *category == event.category()).unwrap();
         Self::choice(theme, "Category", categories.map(Category::label), current, move |index| {
-            Calendar::set_category(&mut calendar, id, categories[index])
+            record.send(EventMessage::SetCategory { category: categories[index] });
         })
     }
 
-    fn privacy(theme: &Theme, mut calendar: Instance<Calendar>, id: EventId, event: &Event) -> Form {
+    /// Only an Owner sees a private event, so while anyone else is on it, this says why it
+    /// can't be made private instead of offering it.
+    fn privacy(theme: &Theme, mut record: Instance<EventRecord>, event: &Event) -> Flow {
+        if !event.private() && !event.may_be_private() {
+            let message = "Only Owners can see a private event. Remove the other attendees first.";
+            let items = vec![Display::instructions(message)];
+            let page = PageType::display("Privacy", items, None, Bumper::None, Offset::Center);
+            return Flow::new(vec![Page::Static(Box::new(page))]);
+        }
         let current = usize::from(event.private());
-        Self::choice(theme, "Privacy", ["Not private", "Private"], current, move |index| {
-            Calendar::set_private(&mut calendar, id, index == 1)
-        })
+        let labels = ["Not private", "Private"];
+        Flow::from_form(Self::choice(theme, "Privacy", labels, current, move |index| {
+            record.send(EventMessage::SetPrivate { private: index == 1 });
+        }))
     }
 
     /// A one-step radio. chk always selects the first option, so the event's value is marked
