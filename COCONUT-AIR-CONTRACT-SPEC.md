@@ -6,11 +6,11 @@ Status: matches design v1, except where it is ahead of it (listed in `design/CHA
 
 Bob owns his Coconut Calendar. Ownership means the power to create, modify, and delete events. Bob can extend ownership permissions to others (bots and humans). This means that a bot has varying levels of access to the calendar, as Bob sees fit.
 
-The primary object in Coconut is the Event, it is technically described below, although this technical definition is a work in progress. Events are collected into a BTree. Coconut's codebase pulls these events from the BTree and populates them into appropriate dates in the UI. The "calendar" is an object too: `Calendar` holds the BTree of events, and the UI renders them on-screen.
+The primary object in Coconut is the Event, it is technically described below, although this technical definition is a work in progress. Each event is its own AIR instance (an `EventRecord`), and each user also has one private `Settings` instance (who they share with, nicknames, which shared calendars are shown). Coconut's codebase reads the events a device holds and populates them into the appropriate dates in the UI. There is no single "calendar" object: the calendar is that view over many instances (see "Contracts and messages" in section 2).
 
 Every event is stored and synced through AIR, the ramp stack's storage and sync
 layer, so an event created on one device shows up on the user's other devices.
-The code lives in `src/calendar.rs`.
+The code lives in `src/calendar.rs` and `src/calendar/`.
 
 This spec leads the code: changes are made here first, then the code is updated
 to match.
@@ -43,7 +43,7 @@ Screen numbers such as "see 21b" refer to `design/v1/screens/21b-*.png`.
 | `recurrence`       | `Option<Recurrence>` | How the event repeats, until when, and which occurrences were cancelled or changed. `None` if it happens once. | `Some(Recurrence { frequency: Frequency::Weekly { days: vec![Weekday::Mon] }, interval: 1, until: Some(2027-06-30), count: None, exceptions: {} })` |
 | `category`         | `Category`       | Whether it's a work or personal event. Shown as a text label (see `Category`). | `Category::Work` |
 | `time_proposals`   | `Vec<TimeProposal>` | New times that users have proposed and that are still waiting for everyone to agree. Empty if there are none. | `vec![TimeProposal { proposer: charlie, timing: Timing::Timed { .. }, approvals: {bob} }]` |
-| `private`          | `bool`           | `true` if only users with `Visibility::Private` can see the event (see section 3). Starts `false`. | `false` |
+| `private`          | `bool`           | `true` if the event is private: hidden from people who only get it through the Owner's calendar (see section 3, Visibility). Starts `false`. | `false` |
 | `deleted`          | `bool`           | `true` once the whole event has been deleted, including every occurrence if it repeats. Starts `false`. | `false` |
 | `created_by`       | `Name`           | Who created the event. `apply` sets this from `metadata.signer` on `CreateEvent`. | the creator's `Name` |
 | `last_changed_by`  | `Name`           | Who last actually changed the event. Set to the creator on `CreateEvent`; later messages update it only when the event changes. | the last editor's `Name` |
@@ -123,7 +123,7 @@ pub enum Response {
 ```
 
 Entries with `calendar: true` were never asked to answer, so the owner's
-Attendees page will show "Shared calendar" for them instead of Pending (step
+Attendees page shows "Shared calendar" for them instead of Pending (built in
 6c). A name can appear more than once; its role is the most powerful of its
 entries.
 
@@ -146,7 +146,8 @@ Proposing again replaces their earlier one. That way a proposal can be
 identified by its proposer and occurrence. When a proposal for one occurrence
 goes through, it becomes an exception that changes that occurrence's `timing`.
 For a proposal about one occurrence, an attendee's response for that occurrence
-(in `Override::responses`) decides whether they're a counterparty.
+(from the per-occurrence answers on `Event`, see Exceptions; their whole-event
+response if they gave none for it) decides whether they're a counterparty.
 
 The time only changes if every counterparty agrees:
 
@@ -169,6 +170,16 @@ The time only changes if every counterparty agrees:
   remaining counterparties have agreed, the time changes.
 - If someone with the `Time` action changes the time directly, every open
   proposal on the event is cancelled.
+
+**Who may propose (decided 2026-12-10, step 6e).** Anyone with the
+`ProposeTime` action: Owner, Editor and Viewer, so every one-off invitee (always
+a Viewer) can. A Viewer still can't change anything; a proposal changes nothing
+until the counterparties agree. The counterparty rule above doesn't depend on
+the proposer's role: Owners plus attendees who have `Accepted`. Entries with
+`calendar: true` are never `Accepted`, so layer entries are never
+counterparties. Availability members don't propose on events, because they
+can't hold one; they send a request on the Owner's Busy instance (see
+Visibility, step 7). `TimeProposal` and its review serve invitees only.
 
 UI: see 28 (proposing a new time) and 29 (a counterparty agreeing or
 declining).
@@ -329,28 +340,38 @@ pub struct Override {
     location: Option<Option<String>>,        // Some(None) clears it for this occurrence
     info: Option<Option<String>>,
     link: Option<Option<String>>,
-    responses: BTreeMap<Name, Response>,     // reserved for per-occurrence answers (step 6e); always empty today
+    responses: BTreeMap<Name, Response>,     // unused, always empty: per-occurrence answers live on `Event` (see below)
 }
 ```
 
 - **Fields that can't differ per occurrence:** `attendees`, `category`,
-  `private` and `recurrence`. Attendees will be able to answer differently for
-  one occurrence (step 6e); until then an answer covers the whole event.
+  `private` and `recurrence`. Attendees can answer differently for one
+  occurrence (step 6e, see "Per-occurrence answers" below); until then an
+  answer covers the whole event.
   Category and privacy stay series-only because privacy decides who can see
   an event (step 7), and a per-occurrence privacy would make one event half
   visible. So Change category and Change privacy have no Which Events? step.
-- **Inviting someone to one occurrence:** the occurrence is *detached*. In one
-  message, it's cancelled in the series and a standalone event (no
-  `recurrence`) is created with the same details: the series' fields with the
-  occurrence's `Override` applied, the series' attendees and their responses
-  for that occurrence. An open time proposal for that occurrence moves to the
-  standalone event as a whole-event proposal (`occurrence: None`), with its
-  approvals kept. The new person is then invited to the standalone event.
-  Because it has its own AIR instance, they only ever hold the key to that one
-  event. A detached event no longer follows later changes to the series (for
-  example a rename). Google behaves the same way. This is step 6d and not
-  built. With per-event instances the new event and the series are two
-  instances, so it can't be one message. Open: see Q-F.
+- **Inviting someone to one occurrence (step 6d, decided 2026-12-10, not
+  built):** the occurrence is *detached*. The sender first creates and shares a
+  standalone event (no `recurrence`) with the same details: the series' fields
+  with the occurrence's `Override` applied, the series' role list, and the
+  attendees' answers for that occurrence (they become the new event's
+  whole-event answers). The new person is added to it. Only then does the
+  sender send `CancelOccurrence { date }` to the series. The two instances
+  can't be changed in one message, so if the cancel never arrives the
+  occurrence is shown twice, never zero times. The series also records
+  `Exception::Detached { by: EventId }`, a variant appended to `Exception` (no
+  version bump), so the old page can say "moved to its own event"; in every
+  other way it behaves like `Cancelled`. An open time proposal for that
+  occurrence moves to the standalone event as a whole-event proposal
+  (`occurrence: None`), with its approvals kept. Because the new event has its
+  own AIR instance, the new person only ever holds the key to that one event.
+  A detached event no longer follows later changes to the series (for example
+  a rename). Google behaves the same way. Detaching needs `Delete` and
+  `Attendee` on the series, so only an Owner or Editor can do it. Still to
+  settle in 6d: how the new event's id reaches the series for `Detached`
+  (`CancelOccurrence { date }` has no field for it; an extra appended message
+  would need no version bump).
 - **Cancelling is permanent.** A cancelled occurrence can't be restored or
   changed. `restore_occurrence` and `change_occurrence` do nothing on it.
 - **`Option<Option<String>>`** is needed for the optional fields because there
@@ -388,6 +409,23 @@ pub struct Override {
 Exceptions are stored on the series, not as separate events. A change to one
 occurrence is then one message to one instance, and can never get out of step
 with the series.
+
+**Per-occurrence answers (step 6e, decided 2026-12-10, not built).** An
+attendee can answer one occurrence of a repeating event differently, for
+example declining just next Tuesday. Those answers live in a separate map on
+`Event`, `BTreeMap<NaiveDate, BTreeMap<Name, Response>>` (original date, then
+attendee), not in `Override`, so editing or restoring an occurrence can't wipe
+them. A new message, `RespondOccurrence { date, response }`, is appended to
+`EventMessage`. Like `Respond` it needs only a place on the role list, and it
+is ignored in the same cases as the other occurrence messages. An attendee with
+no answer for an occurrence uses their whole-event response. Adding the map
+changes `Event`, so it needs the one `CoconutEventV7` bump at the start of 6e
+(see "Versioning plan" in section 2). Dev data is all fake, so the reset is
+fine, and any other event layout change goes into the same bump. An
+occurrence's answers, and any open time proposal for that occurrence, are
+dropped when the occurrence is cancelled, moved by `ChangeOccurrence` (one that
+sets `timing`), or pruned because `SetTiming` or `SetRecurrence` no longer picks
+its date.
 
 **Which Events? (step 3b, decided 2026-11-17).** On a repeating event, Edit
 details (and the header edit icon), Change time and Delete first open a
@@ -646,7 +684,8 @@ tables and save messages also keep `format_time`.
 
 ### Contracts and messages
 
-Coconut stores its data in two AIR contracts. There is no single calendar
+Coconut stores its data in two AIR contracts today (a third, for busy times,
+comes in step 7). There is no single calendar
 instance: each event is its own instance (see "Inviting people"), and each
 user has one private settings instance. Changes to an event are messages to
 that event's instance. AIR checks each message's signature before it's
@@ -678,13 +717,15 @@ instance, shared with everyone on its role list who may see it.
   becomes one. An event that can't be stored (blank title, invalid timing or
   repeat rule, or starting exceptions on a new event) is kept `deleted`,
   since `init` can't refuse it. `private` is cleared if anyone on the list
-  isn't an Owner.
+  isn't an Owner (to change in step 7: see Visibility).
 - `EventMessage`, in this order (append only): `Delete`, `SetTitle`,
   `SetTiming`, `SetLocation`, `SetInfo`, `SetLink`, `SetCategory`,
   `SetPrivate`, `SetRecurrence`, `CancelOccurrence { date }`,
   `ChangeOccurrence { date, changes }`, `RestoreOccurrence { date }`,
   `AddAttendee { name, role }`, `SetAttendeeRole { name, role }`,
   `RemoveAttendee { name }`, `Respond { response }`, `MarkReplaced { by }`.
+  Planned appends for 6e: `RespondOccurrence { date, response }`,
+  `ProposeTime` and `AnswerProposal`.
 - `apply` looks up the sender's role on the list and ignores the message
   unless that role allows **every** action it needs (section 4). `Respond`
   needs only that the sender is on the list. A replaced event ignores every
@@ -697,10 +738,23 @@ settings, never shared. `init` is `()`, so every device signed in as the
 same user opens the same instance. Only the creator's messages apply.
 Fields: `defaults` (who gets every new event, and with which role; never the
 creator), `hidden_events`, `hidden_senders`, `nicknames` (private names for
-people), `shown_calendars` (see "Calendar layers"). `SettingsMessage`, in
+people, keyed by `Name`), `shown_calendars` (see "Calendar layers"). `SettingsMessage`, in
 this order: `SetDefault`, `RemoveDefault`, `HideEvent`, `UnhideEvent`,
 `HideSender`, `UnhideSender`, `SetNickname`, `ClearNickname`,
 `ShowCalendar`, `HideCalendar`.
+
+**`Busy`** (step 7, decided 2026-12-10, not built): one instance per Owner that
+gives Availability members their busy times. New contract id (for example
+`CoconutBusyV7`); the event contract isn't involved. See "Busy times" under
+Visibility.
+
+**Versioning plan (decided 2026-12-10).** `CoconutEventV6` and
+`CoconutSettingsV6` don't change through step 6d. There is one
+`CoconutEventV7` bump, at the start of 6e, for the per-occurrence answers map
+(see Exceptions); any other event layout change is batched into that same
+bump, so there is only ever one reset. Step 7 adds the new Busy contract id
+instead of changing an existing one. Appended enum variants (`RespondOccurrence`,
+`Exception::Detached` and the like) need no bump.
 
 **Creating:** `EventRecord::create(ctx, settings, event)` makes the creator
 an Owner (response `Accepted`) and adds everyone in the creator's People
@@ -757,7 +811,7 @@ which is fine because exceptions are few.
 | -------- | -------- | -------------- |
 | `ChangeOccurrence { date, changes }` | The action for each field it changes (e.g. `Time` for `timing`) | Sets the exception for the occurrence on its original date `date`. Replaces any earlier changes to that occurrence. Does nothing if the occurrence is cancelled. |
 | `RestoreOccurrence { date }` | The actions for the fields it had changed | Removes a `Changed` exception, so the occurrence goes back to matching the series. Does nothing if the occurrence is cancelled. |
-| `DetachOccurrence { id, date, new_id }` | `Delete` and `Create` | Planned for step 6d; not built yet. Turns one occurrence into a standalone event (see "Inviting someone to one occurrence" in section 1). With per-event instances the new event and the series are two instances, so this can't be one message. Open: see Q-F. |
+| `DetachOccurrence` (a client flow, not one message) | `Delete` and `Attendee` on the series | Planned for step 6d; not built yet. Turns one occurrence into a standalone event (see "Inviting someone to one occurrence" in section 1): create and share the new event, then send `CancelOccurrence { date }` to the series. With per-event instances the two can't be one message, so a failure shows the occurrence twice, never zero times. |
 | `SplitSeries { id, from, new_id, changes }` | `Recurrence`, `Create`, and the action for each field it changes | Planned for after the first pass; not built. "This and following events". |
 
 `split_series` must be one message. As two messages (change `until`, then
@@ -788,12 +842,13 @@ one person. Callers send it with `record.send(...)`.
 | `SetLink { link }` | `Link` |
 | `SetRecurrence { recurrence }` | `Recurrence` |
 | `AddAttendee { name, role }` | `Attendee` |
-| `SetAttendeeRole { name, role }` | `Attendee` |
+| `SetAttendeeRole { name, role }` | `Members` |
 | `RemoveAttendee { name }` | `Attendee` |
 | `MarkReplaced { by }` | `Attendee` |
 | `SetCategory { category }` | `Category` |
 | `SetPrivate { private }` | `Privacy` |
 | `Respond { response }` | none: the sender only has to be on the role list |
+| `RespondOccurrence { date, response }` | none: the sender only has to be on the role list (planned, step 6e) |
 
 `SetRecurrence` with `None` stops the event repeating. `SetTiming` also
 cancels every open time proposal on the event. There is no message that adds
@@ -848,7 +903,7 @@ In `apply`:
   stored for a date that isn't in the series.
 - `ChangeOccurrence` is also ignored if the occurrence is cancelled, `title`
   is set but blank, `timing` is set but not valid, `responses` isn't empty
-  (until step 6e), or nothing is left to change after cleaning. Cleaning trims
+  (answers go through `RespondOccurrence`, step 6e), or nothing is left to change after cleaning. Cleaning trims
   the text fields (`location`, `info` and `link`) with `Event::optional` (a
   blank one becomes `Some(None)`, "cleared").
 - `RestoreOccurrence` removes a `Changed` exception and does nothing on
@@ -885,13 +940,15 @@ and "This can't be undone."), because cancelling is permanent; Continue
 cancels it. Both return to the day screen (UI: see 16).
 
 **Answering and proposing:** `Respond` depends on who the sender is, not their
-role: any attendee on the role list, for their own response only. It answers
-for the whole event; per-occurrence answers are step 6e.
+role: any attendee on the role list, for their own response only. `Respond`
+answers for the whole event; `RespondOccurrence` (step 6e) answers for one
+occurrence.
 
 | Message | Who can use it |
 | -------- | ---------------- |
 | `Respond { response }` | An attendee on the role list, for their own response only (whole event). |
-| `propose_time` (planned, step 6e) | Anyone with the `ProposeTime` action. With `occurrence`, proposes moving just that one. Who may propose, and whether Viewer invitees can, is open: see Q-D. |
+| `RespondOccurrence { date, response }` (planned, step 6e) | An attendee on the role list, for their own answer to one occurrence. |
+| `propose_time` (planned, step 6e) | Anyone with the `ProposeTime` action: Owner, Editor and Viewer, so invitees can (decided 2026-12-10). With `occurrence`, proposes moving just that one. Availability members can't; they send a request on the Busy instance (step 7). |
 | `answer_proposal` (planned, step 6e) | A counterparty (see `TimeProposal`). |
 
 Deleting doesn't remove anything, because data sent to AIR is permanent. A
@@ -929,7 +986,8 @@ their AIR `Name`.
 4. **Attendees answer inside the event's instance.** `Respond` is a message
    to that instance, signed by the attendee, so the owner sees each answer and
    who gave it. In 6c an answer covers the whole event; per-occurrence answers
-   come in 6e. `propose_time` and `answer_proposal` are 6e.
+   come in 6e (`RespondOccurrence`, stored in a new map on `Event`).
+   `propose_time` and `answer_proposal` are 6e.
 5. **Removing an attendee** takes them off the list, but they still hold the
    instance's key. If the event is over, they're simply dropped. Otherwise the
    event moves to a **new instance** that they don't hold: a copy without them
@@ -941,7 +999,16 @@ their AIR `Name`.
    otherwise it is ignored and the old event stays. If the old instance isn't
    held (someone invited after the re-key), the new one shows as an event of
    its own. Only an Owner or Editor may remove people, and an Owner can't be
-   removed.
+   removed. An Editor can't remove their own row (decided 2026-12-10, not
+   built): leaving an event means hiding the layer or declining it, because a
+   self-removal by re-key would leave the Editor holding the new instance's key
+   with no role.
+
+Known issue: two concurrent re-keys (two people removing someone at the same
+time) can leave the event shown twice, because each makes its own replacement.
+The fix, for later, is to prefer the replacement that matches the old event's
+`replaced_by`. (A related re-key issue, for `Settings.hidden_events`, is in
+section 6.)
 
 Screens (step 6):
 
@@ -949,31 +1016,39 @@ Screens (step 6):
   device knows, with a "New contact" action, the same pattern as Orange's "Add
   members". Each person picked is shared with, then added as a Viewer
   (`record.share(name)`, then `AddAttendee { name, role: Viewer }`). People
-  already on the event are left out. There's no "optional guest" flag.
-- **Attendees** (UI: see 25): one row per person with their answer ("Owner" for
-  the Owner), plus the Invite people bumper. A manager (a role that allows
+  already on the event are left out. There's no "optional guest" flag. Each person is shown by the user's
+  nickname for them where one is set (6c).
+- **Attendees** (UI: see 25): one row per person, by nickname where set, with their answer
+  ("Owner" for the Owner), sorted Owner, Accepted, Tentative, Pending,
+  Declined, plus the Invite people bumper. A manager (a role that allows
   `Attendee`) taps a non-Owner row to remove them, with a Remove / Cancel
   confirmation; there is no "Remove someone" button (chk's second bumper button
   pops the page). Attendees can always read this list, because they hold the
-  event's instance. In 6c, entries from People defaults will show "Shared
-  calendar" instead of Pending.
-- **Invites** is a root tab (UI: see 26). It lists invites waiting for an answer
-  (marked with a dot) and answered ones. Not built yet: step 6c. Gus approved
-  for 6c: Invites holds one-off invites only (layer events never appear);
-  pending invites also show in the month, marked "Invited"; red dots plus a
-  count in the section title; past, deleted and replaced events are dropped.
-- **Invitation** (UI: see 27): the invitee's view of an event, with the actions
-  Accept, Tentative, Decline and Propose new time (`respond`, `propose_time`).
-  For a repeating event, a one-step picker first asks "This occurrence" or
-  "All". Gus approved for 6c: the existing event page is reused for answering,
-  with no separate Invitation page; answers cover the whole series only, and
-  the page says "Applies to every occurrence" (per-occurrence answers are 6e);
-  Propose new time is hidden until 6e; "From" shows the event's Owner.
-- **Propose new time** (UI: see 28): for a repeating event, a choice of this
+  event's instance. Entries from People defaults show "Shared
+  calendar" instead of Pending (6c).
+- **Invites** is a root tab (UI: see 26), built in 6c. It lists **Waiting for
+  you (N)**, the one-off invites not yet answered, each row with a red dot, and
+  **Answered**, with the answer given. A row reads "From {name} · {date,
+  time}". Invites holds one-off invites only: layer events never appear. A
+  pending invite also shows in the month and day list, with the day row's
+  subtitle starting "Invited · ". Past, deleted and replaced events are
+  dropped. Decline is stored as `Response::Declined`: the event leaves the
+  month and day lists, stays under Answered, and the answer can be changed
+  later. A red dot on the Invites navigation item itself is wanted but not
+  built: see section 6.
+- **Invitation** (UI: see 27): the invitee's view is the existing event page,
+  not a separate Invitation page (built in 6c). While the answer is Pending it
+  shows "You're invited."; the table gets **From** (the event's Owner, by
+  nickname where set) and **Your answer** rows, and the actions are Accept,
+  Tentative and Decline (`respond`). A repeating event says "Applies to every
+  occurrence.", because answers cover the whole series until 6e. In 6e the
+  "This occurrence / All" picker of screen 27 and Propose new time (Viewers
+  included) arrive; Propose new time is hidden until then.
+- **Propose new time** (UI: see 28, step 6e): for a repeating event, a choice of this
   occurrence or the whole event first, then Date, Start Time, End Date, End
   Time, a review of the current and proposed times, and Success. There's no
   message field.
-- **Proposal review** (UI: see 29): what a counterparty sees. It shows who
+- **Proposal review** (UI: see 29, step 6e): what a counterparty sees. It shows who
   proposed, the current and proposed times, and who has agreed so far, with
   Agree and Decline buttons (`answer_proposal`).
 
@@ -987,7 +1062,7 @@ Open questions:
 
 ## 3. Groups
 
-Bob has friends and colleagues who need to interact with his calendar (more specifically, his events). Bob has the option to assign roles to any person (or bot) that he wants. The assignment of roles is best understood as ownership permissions. Bob might favor his personal assistant, Alice, to have full control over his calendar. This means the ability to create, modify, and delete events as Alice sees fit, without Bob's explicit approval prior to each action. Bob has a colleague, Charlie, who needs to ability to propose new event times. Bob can thus assign the role "Availability" to Charlie. This role is more limited in scope than "personal assistant" in that it does not have the power to create or delete events, it only can propose a new time for an event.
+Bob has friends and colleagues who need to interact with his calendar (more specifically, his events). Bob has the option to assign roles to any person (or bot) that he wants. The assignment of roles is best understood as ownership permissions. Bob might favor his personal assistant, Alice, to have full control over his calendar. This means the ability to create, modify, and delete events as Alice sees fit, without Bob's explicit approval prior to each action. Bob has a colleague, Charlie, who needs to ability to propose new event times. Bob can thus assign the role "Availability" to Charlie. This role is more limited in scope than "personal assistant" in that it does not have the power to create or delete events, it only can see when Bob is busy and propose a new meeting in a free slot, which Bob accepts.
 
 An Coconut event is digital and thus differs from the material world. The creator of an event is the owner by default. Ownership is defined by control, ie, the power to modify the event's title, info box, time, and attendee list.
 
@@ -1006,8 +1081,8 @@ pub enum Role {
 
 | Role | Who | Visibility | Example |
 |------|-----|------------|---------|
-| `Availability` | Someone who needs to see when the calendar is busy and propose a new event for an Owner to approve (for example a colleague finding an open slot). | `FreeBusy` | Charlie |
-| `Viewer` | Someone who can look at event details but not change anything. | `Details` | — |
+| `Availability` | Someone who needs to see when the calendar is busy and propose a new meeting in a free slot for an Owner to accept (for example a colleague finding an open slot). | `FreeBusy` | Charlie |
+| `Viewer` | Someone who can look at event details and propose a new time, but can't change anything. Every one-off invitee is a Viewer. | `Details` | — |
 | `Editor` | Someone who can create, change and delete events, but can't manage people and can't see or set private events. | `Details` | — |
 | `Owner` | The calendar's owner, and anyone the owner trusts with full control, such as a personal assistant or the owner's own agent. | `Private` | Bob, Alice |
 
@@ -1029,8 +1104,13 @@ Screens (step 5, updated in 6a and 6b):
   "(you)". The user has no detail page (nothing to change or remove). Add
   Person, Rename, Change role and Remove always show: they are this user's own
   settings, not gated by role. Rename sets a private nickname
-  (`Settings.nicknames`), shown instead of the profile name where this user
-  sees that person; it is kept if the person is removed from People.
+  (`Settings.nicknames`), shown instead of the profile name everywhere this
+  user sees that person: People, Invite people, Attendees, "From", Invites and
+  the Day list (built in 6c). Nicknames are keyed by `Name`, so they are kept if
+  the person is removed from People, and they also name people who are only
+  attendees (decided 2026-12-10). Each row's subtitle says in direction words
+  what that person gets from this user: "Sees your availability", "Sees your
+  calendar" or "Can edit your calendar" (6c).
 - **Add Person** (UI: see 21, 21b): `FormItem::search` over the profiles this
   device already knows (people already in People are left out), with "New
   contact" to paste or scan an AIR `Name`, then a **Role** radio list, then
@@ -1041,8 +1121,11 @@ Screens (step 5, updated in 6a and 6b):
   busy."; Viewer "Sees event details. Can't make changes."; Editor "Can create
   and change events. Doesn't see private events."; Owner "Full control; sees
   private events." Events that already exist aren't shared with the new person.
-- **Person detail** (UI: see 22): their default role, what it sees and what
-  they can do, with Rename, Change role and Remove. Remove asks for
+- **Person detail** (UI: see 22): their default role (the table row is "Their
+  role"; on a Shared with me person it is "Your role"), what it sees and what
+  they can do, with Rename, Change role and Remove. Under the table an
+  **AirName** block shows the person's full `Name` string, wrapped, with a Copy
+  button, for people in People and under Shared with me (6c). Remove asks for
   confirmation (Remove / Cancel) and says "They'll stop getting new events.
   Events they already have stay shared." chk's role list always starts on the
   first option, so Change role puts the current role first and marks it, rather
@@ -1052,10 +1135,14 @@ Screens (step 5, updated in 6a and 6b):
   another person can scan it from Add Person's New contact. (Built in step
   6a.)
 - **Shared with me** (see "Calendar layers") lists the calendars others share
-  with this user, each shown or hidden.
-- Availability members: no events are shared with them until step 7; the person
-  page says "Availability sharing comes in a later step; no events are shared
-  with them yet."
+  with this user. A row's subtitle says what the user can do there and whether
+  it is shown, for example "You can edit their calendar · Hidden" (6c). The
+  role is the user's role on that owner's newest event (decided 2026-12-10;
+  built today as the most powerful role on any of that owner's events).
+- Availability members: no events are shared with them until step 7 (then they
+  get the Owner's Busy instance, see Visibility); the person page says
+  "Availability sharing comes in a later step; no events are shared with them
+  yet."
 - The History log (UI: see 23) is not in the order of work; the event detail
   page shows Created by and Last changed by instead.
 
@@ -1078,31 +1165,71 @@ roles whose visibility fits an event can hold its instance
 (`Event::visible_to`): `Details` and `Private` roles can; `FreeBusy` cannot,
 so Availability members receive nothing yet. A private event can have Owners
 only: `SetPrivate(true)` is ignored while a non-Owner is on the event, and
-`init` clears `private` if the role list has a non-Owner. Whether a private
-event may have explicit invitees is open: see Q-H. The three-instance split
-below is the step 7 design and is not built; how busy times reach an
-Availability member is open: see Q-A and Q-B.
+`init` clears `private` if the role list has a non-Owner. The decisions of
+2026-12-10 for step 7 follow below. None of them is built.
 
 Roles control *changes* by checking the sender's role when a message is applied.
 That can't control *reading*: anyone who has an AIR instance's `Location` has
-its key and can read everything in it. So visibility is enforced by splitting
-the calendar into separate AIR instances, and only giving a user the instances
-their visibility allows:
+its key and can read everything in it. So visibility is enforced by who is
+given which instance:
 
 | Instance | Contains | Given to |
 | ---------- | ---------- | ---------- |
-| Busy times | Start and end times of every event, with no other details | `FreeBusy`, `Details`, `Private` |
-| Events | Full details of events that aren't private | `Details`, `Private` |
-| Private events | Full details of private events | `Private` |
+| Event (one per event) | Full details of that event | Roles whose visibility fits (`Details`, `Private`), and anyone explicitly invited |
+| Busy (one per Owner, step 7) | The times of every event the Owner holds, no other details | Every Availability member in the Owner's People |
 
-Events with attendees also have their own instance (see "Inviting people" in
-section 2). The "Events" or "Private events" instance holds a reference to it.
+**Busy times (step 7, decided 2026-12-10).** An Availability member gets busy
+times from one `Busy` instance per Owner, not from the events themselves.
+
+- It is its own contract with a new id (for example `CoconutBusyV7`), with no
+  change to the event contract. `Init` is `()`, so its location is
+  `hash((), owner)`, the same trick as `Settings`: every device signed in as
+  the Owner opens the same instance. Only that Owner's clients write to it.
+- It holds one block per event: timing, recurrence, and whether it is deleted
+  or cancelled. Times only: no title, location, info or attendees.
+- It includes every event the Owner holds, private events too (a private event
+  still blocks time).
+- It is shared with every Availability default in the Owner's People.
+  Removing an Availability person is one re-key of one instance.
+- An Owner's device reconciles it from the `EventRecord`s it holds, so it also
+  mirrors edits an Editor made. It is only as fresh as the Owner's last
+  running device, and an Editor's edit is mirrored only once an Owner's device
+  runs. It covers events that already exist, not just new ones.
+- A shown Availability layer appears in Home as "Busy" blocks (see "Calendar
+  layers" and Screens below).
+- To settle in step 7: how a block is keyed, since a re-key changes the
+  event's `EventId`.
+- **Requests.** An Availability person proposes a **new meeting in a free
+  slot** (title and timing) as a request message on the Busy instance (an
+  appended message that Availability may send). The Owner accepts it, and the
+  Owner's client creates a real event. Proposing a move of an existing event
+  could come later without a schema change. There is no screen for the Owner's
+  side of a request yet (screens 28 and 29 are for invitees).
+
+**Private events (decided 2026-12-10, step 7, not built).** Private hides an
+event only from `calendar: true` entries, that is, from people who get the
+Owner's calendar as a layer. It does not limit who may be invited: explicitly
+invited attendees are allowed on a private event, so making an event private
+no longer means removing everyone first. This changes `visible_to` and
+`may_be_private`, with no schema change. The role table's "can't see private
+events" for Editors is about calendar sharing: someone invited to a private
+event sees it.
+
+**Removing someone from People (decided 2026-12-10).** In 1.0 it affects new
+events only: they stop getting new events, and events they already hold stay
+shared. Removing them from one event (re-key, see "Inviting people") is the
+only way to cut off an existing event.
+
+> **Pre-release security requirement.** Before ANY public release, Coconut
+> needs a bulk **Stop sharing past events**: re-key every event that isn't
+> over and that the person is on, so removal really removes access. It is built
+> in step 7, with the re-share machinery that the Busy instance needs anyway.
 
 Costs of this design:
 
-- **One change can touch several instances.** For example, moving an event that
-  isn't private updates it in both "Events" and "Busy times", and the two must
-  stay in sync.
+- **An edit can touch two instances.** An event and the Owner's Busy instance.
+  Busy is reconciled by an Owner's device from the events it holds, so it can lag; it is
+  never the source of truth.
 - **Access can't simply be taken away.** Once a user has an instance's
   `Location`, they have its key for good. Removing their role means creating a
   new instance with a new key, copying the data over, and re-sharing it with
@@ -1119,8 +1246,9 @@ not on). `None` means **My calendar**.
 
 - My calendar holds this user's own events and one-off invites.
 - A layer starts **hidden**. People > Shared with me lists each layer with the
-  user's role (today the most powerful role on that owner's events; roles are
-  per event, so the label can go stale: open, see Q-J) and a Show/Hide action
+  user's role on that owner's newest event (decided 2026-12-10; built today as
+  the most powerful role on any of that owner's events, which goes stale
+  because roles are per event) and a Show/Hide action
   (`ShowCalendar`/`HideCalendar`, stored in `Settings.shown_calendars`). Shown
   layers are merged into the Home month and Day lists; a layer event's Day row
   starts with the owner's name. What the user may do to a layer event depends
@@ -1130,21 +1258,24 @@ not on). `None` means **My calendar**.
 - Layers are keyed by the Owner, not by role or by event.
 - Layer events are not invitations: they never appear in Invites and can't be
   answered (6c, D9).
-- Known open items (6b): an Editor who removes themselves ends up in My
-  calendar (Q-L); layers have no colour or month-row marker.
+- **An Owner always sees an event in My calendar** (decided 2026-12-10, not
+  built): `layer()` returns `None` if the user holds an Owner entry on the
+  event. So to create an event for someone, for example an agent creating one
+  for its user, add them as an Owner default: the event lands in their My
+  calendar, not in the creator's hidden layer.
+- Layers have no colour or month-row marker (chk can't colour rows). An Editor
+  can't remove their own row (see "Inviting people"), so they never end up in
+  My calendar by leaving.
 
 Screens (step 7):
 
-- **Shared** is a root tab (UI: see 30). It lists the people whose calendars
-  are shared with the user, and what the user can see of each ("event details",
-  "busy times only").
-- Tapping one opens that calendar's month and day views, read-only: no Create
-  Event, edit or delete (UI: see 31). With `FreeBusy` visibility, days show
-  "Busy" rows with times only, no titles.
-
-Open: whether there is still a separate Shared tab, now that layers are merged
-into Home and listed under People > Shared with me, is pending Gus's decision:
-see Q-C.
+- **No Shared tab in 1.0** (decided 2026-12-10). The root tabs are Home,
+  Invites and People. People > Shared with me is the list of calendars shared
+  with the user, and each is a layer in Home with Show/Hide. A shown
+  Availability layer shows "Busy" blocks in Home: times only, no titles, with
+  the owner's name in front like other layer rows. Screens 30 and 31 (a Shared
+  tab with a read-only month per person) are superseded and not built; an
+  Editor on a layer can edit from Home anyway, so "read-only" no longer holds.
 
 ------
 
@@ -1170,7 +1301,7 @@ pub enum Action {
 }
 ```
 
-Four-role permissions (Gus, 2026-11-24):
+Four-role permissions (Gus, 2026-11-24; `ProposeTime` for Viewer added 2026-12-10):
 
 | Action | `Owner` | `Editor` | `Viewer` | `Availability` |
 | -------- | :--------: | :--------: | :--------: | :-----------: |
@@ -1183,14 +1314,14 @@ Four-role permissions (Gus, 2026-11-24):
 | `Recurrence` | ✅ | ✅ | ❌ | ❌ |
 | `Attendee` | ✅ | ✅ | ❌ | ❌ |
 | `Link` | ✅ | ✅ | ❌ | ❌ |
-| `ProposeTime` | ✅ | ✅ | ❌ | ✅ |
+| `ProposeTime` | ✅ | ✅ | ✅ | ✅ |
 | `Privacy` | ✅ | ❌ | ❌ | ❌ |
 | `Category` | ✅ | ✅ | ❌ | ❌ |
 | `Members` | ✅ | ❌ | ❌ | ❌ |
 
 | Action | Changes the field |
 | -------- | ------------------- |
-| `Create` | Adds a new event |
+| `Create` | Adds a new event. Checked by nobody: everyone creates in their own calendar. To create for someone, add them as an Owner default (see "Calendar layers"). |
 | `Delete` | `deleted` (the whole event), or a `Cancelled` exception (one occurrence) |
 | `Title` | `title` |
 | `Time` | `timing`, directly, without a proposal. Includes switching between all-day and set times. |
@@ -1199,10 +1330,10 @@ Four-role permissions (Gus, 2026-11-24):
 | `Recurrence` | `recurrence`'s `frequency` and `until` |
 | `Attendee` | `attendees` (adding and removing attendees) |
 | `Link` | `link` |
-| `ProposeTime` | `time_proposals` (adding a proposal). Defined for Availability and Owner; not wired until step 6. Editor also has it, and can already set the time. |
-| `Privacy` | `private` (moves the event between the "Events" and "Private events" instances) |
+| `ProposeTime` | `time_proposals` (adding a proposal). Held by every role. Not wired until step 6e, where it serves invitees (Viewers included). For Availability it means a new-meeting request on the Busy instance (step 7), since they can't hold an event. Editor and Owner can already set the time. |
+| `Privacy` | `private` (hides the event from `calendar: true` entries; see Visibility) |
 | `Category` | `category` |
-| `Members` | The calendar's member list (adding a person, changing a role, removing a person) |
+| `Members` | Someone's role on an event (`SetAttendeeRole`). Owner only since 6c. People defaults are the user's own `Settings` and aren't gated by it. |
 
 `CreateEvent` also needs `Privacy` if the sent event is already private, so an
 Editor can't create a private event that way. `CancelOccurrence` needs
@@ -1212,17 +1343,19 @@ cleared, and is ignored if there isn't one.
 
 Roles are per event. `apply` checks the sender's entry on the event's role
 list; there is no calendar-wide role. `Create` is checked by nobody: every user
-creates events in their own calendar. `Members` has no message: People defaults
-are the user's own `Settings`. `AddAttendee`, `SetAttendeeRole`,
-`RemoveAttendee` and `MarkReplaced` need `Attendee`; no message can add, remove
-or demote an Owner. `Respond` needs only a place on the list. Since `Attendee`
-is held by Editors, an Editor can add people and change a non-Owner's role on
-an event (no screen sends `SetAttendeeRole` yet). Whether that is wanted, and
-whether `Create` and `Members` stay in the tables, is open: see Q-I.
+creates events in their own calendar. `Members` is the action for
+`SetAttendeeRole`: since 6c only an Owner may change someone's role on an
+event (before, it needed `Attendee`, which Editors hold). `AddAttendee`,
+`RemoveAttendee` and `MarkReplaced` need `Attendee`; no message can add,
+remove or demote an Owner. An Editor can't remove their own row (decided
+2026-12-10, not built). `Respond` needs only a place on the list. Whether
+events need a role-change screen is open: no screen sends `SetAttendeeRole`
+yet (see section 6).
 
-An event is private only while everyone on it is an Owner, so `Privacy` does
-not move an event between instances: `SetPrivate(true)` is ignored while a
-non-Owner is on it.
+Today an event is private only while everyone on it is an Owner:
+`SetPrivate(true)` is ignored while a non-Owner is on it. Decided 2026-12-10
+(step 7): private hides an event only from `calendar: true` entries, and
+explicitly invited attendees may be on a private event (see Visibility).
 
 ### Who made each change
 
@@ -1246,7 +1379,9 @@ needs. `Respond` never moves `last_changed_by`.
 
 - **For AIR's developer:** will AIR get a way to revoke someone's
   access to an instance or rotate its key? Nothing exists in air 4.0.1 or
-  ramp2 3.0.4. Until then, removing a role means rebuilding instances (see
+  ramp2 3.0.4. Until then, access is cut off by rebuilding instances. Decided
+  2026-12-10: in 1.0, removing someone from People stops new events only, and a
+  bulk "Stop sharing past events" is required before any public release (see
   section 3, Visibility).
 
 ------
@@ -1268,11 +1403,11 @@ ownership and permissions model.
 - **Editing events** (the editing methods in section 2).
 - **Inviting other Coconut users** (see "Inviting people" in section 2).
 - **Roles, visibility and time proposals** (sections 3 and 4).
-- **Root tabs:** Home (the month view), Invites (step 6c) and People are
-  separate roots, which pelican shows as a tab bar on iPhone (UI: see 19, 20,
-  26). Today the tabs are Home and People. pelican has no calendar or envelope
-  icon, so the tabs use Home, Messages and Group. Whether there is a Shared tab
-  is open: see Q-C.
+- **Root tabs:** Home (the month view), Invites and People are separate roots
+  (all built, the last in 6c), which pelican shows as a tab bar on iPhone (UI:
+  see 19, 20, 26). There is no Shared tab in 1.0 (decided 2026-12-10). pelican
+  has no calendar or envelope icon, so the tabs use Home, Messages and Group. A
+  red dot on Invites for a new invite is wanted but blocked: see section 6.
 - **Two views,** plus the event detail page (see "Editing screens" in
   section 2):
 
@@ -1364,19 +1499,35 @@ Done:
    re-key on remove, the contacts-only filter, private nicknames, and
    Owner-keyed calendar layers.
 
+6c. Invites tab and answering one-off invites (committed `0336d79`,
+   2026-12-10; no contract change): Invites with Waiting for you (N) and
+   Answered; the event page's From and Your answer with Accept, Tentative and
+   Decline; Declined hides the event; nicknames wherever a person is named;
+   the full AirName with Copy on the person page; People subtitles in
+   direction words; "Their role" and "Your role" on the person page;
+   `SetAttendeeRole` needs `Members` (Owner only). (UI: see 26, 27)
+
 Left:
 
-6c. Invites tab and answering one-off invites: Accept, Tentative, Decline;
-   whole series only; Declined hides the event; the owner's Attendees shows
-   answers. Not built yet. (UI: see 26, 27)
-6d. `DetachOccurrence`: invite someone to one occurrence. Open: see Q-F.
-6e. Per-occurrence answers, invitee time proposals and Proposal review (UI:
-   see 28, 29). Open: see Q-D and Q-E. The Availability approval flow is not
-   here: it needs step 7's busy times.
-7. Visibility: busy times for Availability members and their requests, the
-   private-event rules, and what happens to the Shared tab (UI: see 30, 31).
-   Includes revoking access. Open, pending Gus's decisions: see Q-A, Q-B, Q-C,
-   Q-G, Q-H and Q-K.
+6d. `DetachOccurrence`: invite someone to one occurrence (decided 2026-12-10:
+   create the standalone event first, then cancel the date on the series;
+   `Exception::Detached` appended). It also carries three small behavior fixes
+   decided the same day: an Owner always sees an event in My calendar, the
+   Shared with me label is the role on that owner's newest event, and an Editor
+   can't remove their own row. No version bump.
+6e. The one `CoconutEventV7` bump, at the start: the per-occurrence answers map
+   on `Event` (any other event layout change goes into it). Then
+   `RespondOccurrence`, invitee time proposals (Viewers included) and Proposal
+   review (UI: see 28, 29), with the drop rules for answers and proposals when
+   an occurrence is cancelled, moved or pruned. The Availability flow is not
+   here: it needs step 7's Busy instance.
+7. Visibility: the `Busy` contract (new id, e.g. `CoconutBusyV7`), the Owner
+   device's reconciler, Availability layers shown as "Busy" blocks in Home, and
+   new-meeting requests from Availability members; the private-event rules
+   (private hides only from layer entries; invited attendees allowed); and the
+   bulk "Stop sharing past events", which is a **pre-release security
+   requirement**: it must exist before any public release. There is no Shared
+   tab (UI: 30 and 31 are superseded).
 
 After the first pass: `SplitSeries` ("This and following"), the hide-list and
 block-sender screens, the History log (UI: see 23), notifications.
@@ -1395,7 +1546,8 @@ block-sender screens, the History log (UI: see 23), notifications.
 ## 6. Open questions from design v1
 
 Things the mockups show, or the Google Calendar study raised, that the spec
-doesn't decide yet. The open questions in sections 2 and 4 still stand.
+doesn't decide yet (the audit's design questions, decided 2026-12-10, are at the
+end of this section). The open questions in sections 2 and 4 still stand.
 
 **New events**
 
@@ -1521,9 +1673,9 @@ doesn't decide yet. The open questions in sections 2 and 4 still stand.
   block-sender screen in 1.0 (6c, D8). `HideEvent` is keyed by the instance id,
   which changes on every re-key, so a hidden event would come back after a
   re-key.
-- **Declined events.** Gus approved for 6c (D3): Decline is stored as
+- **Declined events.** Decided and built in 6c (D3): Decline is stored as
   `Response::Declined`, the event leaves the month and Day lists, stays under
-  Answered in Invites, and the answer can be changed later. Not built yet.
+  Answered in Invites, and the answer can be changed later.
 
 **Roles and history**
 
@@ -1536,25 +1688,39 @@ doesn't decide yet. The open questions in sections 2 and 4 still stand.
   Step 5 stores `created_by` and `last_changed_by` and shows them on the
   event detail page instead of building this log.
 
-**Pending design questions for Gus (from the 2026-12-09 spec audit)**
+**Decided 2026-12-10 (Gus, from the 2026-12-09 spec audit)**
 
-Notes marked "Open: see Q-x" point here. None of these is decided; nothing in
-this spec picks an option for them.
+- **Q-A.** Busy times: one `Busy` instance per Owner (step 7).
+- **Q-B.** Availability proposes a new meeting in a free slot, as a request on
+  the Busy instance.
+- **Q-C.** No Shared tab in 1.0: layers in Home plus People > Shared with me.
+- **Q-D.** Viewers may propose a time.
+- **Q-E.** Per-occurrence answers in a separate map on `Event` (one
+  `CoconutEventV7` bump at 6e).
+- **Q-F.** `DetachOccurrence` creates the standalone event first, then cancels
+  the date on the series; `Exception::Detached` is appended.
+- **Q-G.** Busy includes private events (times only).
+- **Q-H.** Private hides an event only from layer entries; invited attendees
+  are allowed.
+- **Q-I.** An Owner always sees an event in My calendar; to create for someone,
+  add them as an Owner default.
+- **Q-J.** The Shared with me role is the user's role on that owner's newest
+  event.
+- **Q-K.** 1.0 removes from People for new events only; a bulk "Stop sharing
+  past events" is required before any public release.
+- **Q-L.** An Editor can't remove their own row.
+- **Q-M.** Nicknames are keyed by `Name` and kept after removal from People.
+- **Q-N.** No bump through 6d; one `CoconutEventV7` bump at the start of 6e;
+  step 7 adds a new Busy contract id.
 
-- **Q-A.** How an Availability member gets busy times (step 7).
-- **Q-B.** What Availability proposes, and where that request lives.
-- **Q-C.** Whether there is still a separate Shared tab.
-- **Q-D.** Who can propose a time, and who counts as a counterparty (6e).
-- **Q-E.** Where per-occurrence answers are stored (6e).
-- **Q-F.** How `DetachOccurrence` works across two instances (6d).
-- **Q-G.** Whether busy times include private events (step 7).
-- **Q-H.** Whether a private event can have guests.
-- **Q-I.** Creating events on someone's behalf (the agent case).
-- **Q-J.** What the "Shared with me" role label shows.
-- **Q-K.** Revoking past access when removing a person from People.
-- **Q-L.** An Editor who removes themselves from an event.
-- **Q-M.** A nickname kept after the person is removed from People.
-- **Q-N.** The versioning plan (when to bump a contract id).
+**Still open**
+
+- **A role-change screen.** Whether events need one. No screen sends
+  `SetAttendeeRole`, and since 6c only Owners may change roles.
+- **A red dot on the Invites navigation item** for a new invite is wanted but
+  blocked. pelican's `RootInfo` (rev 4522d29) has no badge field, and chk (rev
+  2da2ba1) builds the navigator once at startup. It needs a pelican/chk change:
+  a badge flag on `RootInfo` plus a live update path.
 
 ------
 
