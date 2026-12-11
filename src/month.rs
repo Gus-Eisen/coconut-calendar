@@ -126,8 +126,8 @@ pub struct DayScreen;
 impl DayScreen {
     /// Every day on the month opens one, even with no events. Today and later days have a
     /// Create Event button that starts the new-event flow on this day. A shown Availability
-    /// layer's busy block is a row titled "Busy" with its owner and no detail page, among the
-    /// events: all-day ones first, then by start.
+    /// layer's busy block is a row titled "Busy" with its owner and time and no detail page,
+    /// among the events: all-day ones first, then by start.
     pub fn flow(settings: Instance<Settings>, day: NaiveDate) -> Flow {
         let watch = (
             Watch::list::<EventRecord>(), Watch::list::<Busy>(), Watch::contract(settings),
@@ -138,12 +138,12 @@ impl DayScreen {
             move |ctx: &mut Context, theme: &Theme, (records, busy, settings, _)| {
                 let (zone, width) = (Timing::device_zone(), ctx.window.area().size.0);
                 let agenda = Agenda::new(ctx, records, busy, &settings);
+                // chk captions a row's right side "Details", so the time goes in the subtitle.
                 let busy = agenda.busy_on(day, zone).into_iter().map(|(owner, timing)| {
                     let owner = PeopleScreen::person(ctx, &settings, owner).1;
-                    let owner = Self::fit_label(theme, width, &owner, false);
-                    let time = Self::time_label(&timing, day, zone);
-                    let time = Self::fit_label(theme, width, &time, false);
-                    (timing, ListItem::plain("Busy", &owner, Some(&time), None))
+                    let subtitle = format!("{owner} · {}", Self::time_label(&timing, day, zone));
+                    let subtitle = Self::fit_label(theme, width, &subtitle, false);
+                    (timing, ListItem::plain("Busy", &subtitle, None, None))
                 }).collect::<Vec<_>>();
                 let mut rows = agenda
                     .on(day, zone)

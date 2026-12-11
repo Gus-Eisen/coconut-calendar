@@ -455,7 +455,8 @@ impl Agenda {
     ///
     /// From `busy`, it keeps each contact's newest epoch that isn't retired, unless they're a
     /// hidden sender. Each such owner is a layer with the Availability role, whatever their
-    /// events say, and their blocks show while that layer is turned on.
+    /// events say, and their blocks show while that layer is turned on, except a block for an
+    /// event kept here that this user hasn't declined.
     pub fn new(
         ctx: &mut Context, records: Vec<Instance<EventRecord>>, busy: Vec<Instance<Busy>>,
         settings: &Instance<Settings>,
@@ -520,9 +521,6 @@ impl Agenda {
         let live = live.into_iter().map(|(owner, _, events)| (owner, events))
             .collect::<BTreeMap<_, _>>();
         layers.extend(live.keys().map(|owner| (*owner, Role::Availability)));
-        let busy = live.into_iter().filter(|(owner, _)| settings.calendar_shown(*owner))
-            .flat_map(|(owner, events)| events.into_iter().map(move |event| (owner, event)))
-            .collect();
         let records = states.into_iter().zip(visible)
             .filter(|((_, state), visible)| {
                 *visible && state.event.layer(me).is_none_or(|owner| settings.calendar_shown(owner))
@@ -531,6 +529,15 @@ impl Agenda {
                 let response = state.event.invitation(me);
                 (record, state.event, response)
             })
+            .collect::<Vec<_>>();
+        // A block for an event the views already show in full would be a second row for it.
+        let shown = records.iter().filter(|(.., response)| *response != Some(Response::Declined))
+            .map(|(record, ..)| record.pending().id())
+            .collect::<BTreeSet<_>>();
+        let busy = live.into_iter().filter(|(owner, _)| settings.calendar_shown(*owner))
+            .flat_map(|(owner, events)| events.into_iter().map(move |event| (owner, event)))
+            .filter(|(_, (id, _))| !shown.contains(id))
+            .map(|(owner, (_, event))| (owner, event))
             .collect();
         Agenda { records, layers, busy }
     }

@@ -51,7 +51,8 @@ impl RequestScreen {
             vec![Display::table("Meeting request", rows, None)]
         };
 
-        // The success page gets no `Context`, so submit tells it whether it sent.
+        // The success page gets no `Context`, so submit tells it whether it sent. Its title is
+        // fixed before submit runs, so it can't say which.
         let sent = Rc::new(Cell::new(false));
         let sending = sent.clone();
         let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
@@ -83,7 +84,8 @@ impl RequestScreen {
             FormTimes::end_time_step(times, zone),
         ];
         let review = Review::new("Request Review", review);
-        Form::flow(theme, inputs, Some(review), Some(Success::new("Request Sent", success)), submit)
+        let success = Success::new("Meeting Request", success);
+        Form::flow(theme, inputs, Some(review), Some(success), submit)
     }
 
     /// "Your requests" on `owner`'s shared page: this user's requests to them that aren't

@@ -169,19 +169,19 @@ impl Busy {
         };
         let events = self.events();
         first.iter_days().take_while(|day| *day <= last).any(|day| {
-            events.iter().flat_map(|event| event.covering(day, time_zone)).any(|(_, block)| {
+            events.iter().flat_map(|(_, event)| event.covering(day, time_zone)).any(|(_, block)| {
                 block.instants().is_some_and(|(start, end)| start < to && end > from)
             })
         })
     }
 
     /// Each block as a stand-in event titled "Busy" with the owner as its only Owner, so the
-    /// views can reuse `Event::covering`. Never stored.
-    pub fn events(&self) -> Vec<Event> {
+    /// views can reuse `Event::covering`, each with its event's `EventId`. Never stored.
+    pub fn events(&self) -> Vec<(EventId, Event)> {
         let owner = Attendee {
             name: self.owner, role: Role::Owner, response: Response::Accepted, calendar: false,
         };
-        self.blocks.values().map(|block| Event {
+        self.blocks.iter().map(|(id, block)| (*id, Event {
             title: "Busy".to_string(),
             timing: block.timing,
             location: None,
@@ -195,7 +195,7 @@ impl Busy {
             deleted: false,
             created_by: self.owner,
             last_changed_by: self.owner,
-        }).collect()
+        })).collect()
     }
 
     /// Everyone in People with the Availability role. Never this user: AIR panics if an

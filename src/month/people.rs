@@ -187,8 +187,13 @@ impl PeopleScreen {
                     toggling.send(message.clone());
                 });
                 let toggle = vec![ActionItem::new(toggle, label, icon)];
-                let instructions = match role {
-                    Role::Availability => "Turn it on to see when they're busy in your calendar.",
+                let instructions = match (role, shown) {
+                    (Role::Availability, true) => {
+                        "Turn it off to hide when they're busy from your calendar."
+                    }
+                    (Role::Availability, false) => {
+                        "Turn it on to see when they're busy in your calendar."
+                    }
                     _ => {
                         "Turn it on to see their events in your calendar. \
                          Your role comes from the events they've shared with you."
@@ -415,7 +420,7 @@ impl PeopleScreen {
         });
         let items = vec![
             Display::avatar(avatar, AvatarPurpose::None),
-            Display::confirmation_message("Stop sharing past events?"),
+            Display::confirmation_message("Stop sharing upcoming events?"),
             Display::instructions(
                 "They'll be taken off every event that isn't over yet and that you can manage. \
                  They keep anything they already saw.",
