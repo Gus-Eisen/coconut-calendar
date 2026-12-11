@@ -147,6 +147,23 @@ impl Busy {
     pub fn epoch(&self) -> u32 { self.epoch }
     pub fn retired(&self) -> bool { self.retired }
 
+    /// Whether the valid set time `timing` overlaps a block, checking the occurrences on each
+    /// day it touches in its own zone, and one day either side. All-day blocks have no times,
+    /// so they don't count, and neither does an all-day `timing`.
+    pub fn overlaps(&self, timing: &Timing) -> bool {
+        let Timing::Timed { start, end, time_zone } = *timing else { return false };
+        let Some((from, to)) = timing.instants() else { return false };
+        let Some((first, last)) = start.date().pred_opt().zip(end.date().succ_opt()) else {
+            return false;
+        };
+        let events = self.events();
+        first.iter_days().take_while(|day| *day <= last).any(|day| {
+            events.iter().flat_map(|event| event.covering(day, time_zone)).any(|(_, block)| {
+                block.instants().is_some_and(|(start, end)| start < to && end > from)
+            })
+        })
+    }
+
     /// Each block as a stand-in event titled "Busy" with the owner as its only Owner, so the
     /// views can reuse `Event::covering`. Never stored.
     pub fn events(&self) -> Vec<Event> {

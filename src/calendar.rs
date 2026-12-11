@@ -20,6 +20,8 @@ mod settings;
 pub use settings::*;
 mod busy;
 pub use busy::*;
+mod request;
+pub use request::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Category {

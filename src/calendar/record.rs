@@ -71,6 +71,12 @@ impl EventRecord {
     /// Makes a new event this user owns. Everyone in the People tab's defaults who may hold it
     /// (`Event::may_hold`) is on it with their default role, and it's shared with them.
     pub fn create(ctx: &mut Context, settings: &Instance<Settings>, event: Event) -> Instance<EventRecord> {
+        Self::create_with(ctx, settings, event, vec![])
+    }
+
+    /// `create`, with `extra` entries after the defaults, each kept only if it may hold the
+    /// event and isn't this user. An accepted meeting request adds its requester this way.
+    pub fn create_with(ctx: &mut Context, settings: &Instance<Settings>, event: Event, extra: Vec<Attendee>) -> Instance<EventRecord> {
         let me = ctx.air.me();
         let owner =
             Attendee { name: me, role: Role::Owner, response: Response::Accepted, calendar: false };
@@ -80,6 +86,7 @@ impl EventRecord {
             .map(|(name, role)| {
                 Attendee { name, role, response: Response::Pending, calendar: true }
             })
+            .chain(extra.into_iter().filter(|attendee| attendee.name != me))
             .filter(|attendee| event.may_hold(attendee));
         let attendees = [owner].into_iter().chain(invited).collect();
         Self::open(ctx, Event { attendees, ..event }, None).1
@@ -529,6 +536,15 @@ impl Agenda {
     }
 
     pub fn layers(&self) -> &BTreeMap<Name, Role> { &self.layers }
+
+    /// `owner`'s busy times as `new` picks them: their newest epoch that isn't retired. `None`
+    /// if this user holds none. A meeting request checks its time against it.
+    pub fn live_busy(ctx: &mut Context, owner: Name) -> Option<Busy> {
+        ctx.air.instances::<Busy>().list().into_values()
+            .map(|busy| busy.pending().clone())
+            .filter(|busy| busy.owner() == owner && !busy.retired())
+            .max_by_key(Busy::epoch)
+    }
 
     /// The events in this user's own calendar (`Event::layer` is `None`) that they haven't
     /// declined, by `EventId`: the times `Busy::reconcile` blocks out.

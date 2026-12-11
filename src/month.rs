@@ -15,6 +15,7 @@ mod invites;
 pub use invites::InvitesScreen;
 mod new_event;
 pub use new_event::NewEvent;
+mod request;
 mod schedule;
 mod people;
 pub use people::PeopleScreen;

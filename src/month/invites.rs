@@ -3,22 +3,29 @@ use chk::{Context, Display, ListItem, Page, PageType, Root, Theme, Watch};
 use chrono::Utc;
 use ramp::prism::air::Instance;
 
-use crate::{Agenda, EventRecord, Response, Settings, Timing};
+use crate::{Agenda, EventRecord, MeetingRequest, Response, Settings, Timing};
 
 use super::{DayScreen, EventScreen, PeopleScreen};
+use super::request::RequestScreen;
 
 /// The Invites tab: events this user was invited to one by one, never those from a shared
-/// calendar. Each row opens the event's page, where the invite is answered.
+/// calendar, and meeting requests from Availability members. Each row opens the event's or
+/// request's page, where it's answered.
 pub struct InvitesScreen;
 impl InvitesScreen {
+    /// "Meeting requests" lists the requests waiting for an answer (`RequestScreen::received`).
     /// "Waiting for you" lists the invites not yet answered, each with a dot, and "Answered"
     /// the rest, both soonest first by their next occurrence. Events that are over are left
     /// out. It rebuilds like the month, so adding the sender as a contact shows their invites.
+    /// chk's `Watch` tuple takes at most 4, so this page can't watch anything more.
     pub fn root(settings: Instance<Settings>) -> Root {
+        let watch = (
+            Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>(),
+            Watch::list::<MeetingRequest>(),
+        );
         Root::custom(Page::watching(
-            (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
-            |ctx: &mut Context, theme: &Theme,
-             (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
+            watch,
+            |ctx: &mut Context, theme: &Theme, (records, settings, _, requests)| {
                 // Invites never show busy times.
                 let agenda = Agenda::new(ctx, records, vec![], &settings);
                 let (now, zone) = (Utc::now(), Timing::device_zone());
@@ -57,6 +64,11 @@ impl InvitesScreen {
                     }
                 }
                 let mut lists = vec![];
+                let requests = RequestScreen::received(ctx, theme, &settings, requests);
+                if !requests.is_empty() {
+                    let label = format!("Meeting requests ({})", requests.len());
+                    lists.push(Display::list(Some(&label), requests, None));
+                }
                 if !waiting.is_empty() {
                     let label = format!("Waiting for you ({})", waiting.len());
                     lists.push(Display::list(Some(&label), waiting, None));
@@ -65,7 +77,8 @@ impl InvitesScreen {
                     lists.push(Display::list(Some("Answered"), answered, None));
                 }
                 if lists.is_empty() {
-                    let empty = "No invites. Events people invite you to show up here.";
+                    let empty = "No invites or requests. \
+                                 Events people invite you to, and meeting requests, show up here.";
                     lists.push(Display::instructions(empty));
                 }
                 PageType::root("Invites", vec![], lists, None, None, None)

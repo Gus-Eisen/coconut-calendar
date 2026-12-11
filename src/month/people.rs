@@ -8,9 +8,10 @@ use ramp::prism::air::{Instance, Name};
 
 use std::collections::BTreeMap;
 
-use crate::{Agenda, Busy, EventRecord, Role, Settings, SettingsMessage};
+use crate::{Agenda, Busy, EventRecord, MeetingRequest, Role, Settings, SettingsMessage};
 
 use super::{DayScreen, EventScreen};
+use super::request::RequestScreen;
 
 /// The People tab: this user's sharing defaults. Everyone on it gets every new event this user
 /// creates, with their role; changing it never touches events already made. They're this
@@ -161,11 +162,14 @@ impl PeopleScreen {
 
     /// One calendar shared with this user: their `role` on it, whether its events show in the
     /// month and day lists, and the owner's AIR name. It starts hidden. With Availability, what
-    /// shows is the owner's busy times.
+    /// shows is the owner's busy times, and this user can propose a meeting to them
+    /// (`RequestScreen::form`) and sees their requests to them.
     fn shared(settings: Instance<Settings>, owner: Name, role: Role) -> Flow {
+        let watch =
+            (Watch::contract(settings), Watch::list::<Profile>(), Watch::list::<MeetingRequest>());
         Flow::new(vec![Page::watching(
-            (Watch::contract(settings), Watch::list::<Profile>()),
-            move |ctx: &mut Context, theme: &Theme, (settings, _): (Instance<Settings>, Vec<Instance<Profile>>)| {
+            watch,
+            move |ctx: &mut Context, theme: &Theme, (settings, _, requests)| {
                 let (avatar, username) = Self::person(ctx, &settings, owner);
                 let shown = settings.pending().calendar_shown(owner);
                 let width = ctx.window.area().size.0;
@@ -190,13 +194,28 @@ impl PeopleScreen {
                          Your role comes from the events they've shared with you."
                     }
                 };
-                let items = vec![
-                    Display::avatar(avatar, AvatarPurpose::None),
-                    Display::table("Calendar", rows, Some(toggle)),
-                    Self::air_name(owner),
-                    Display::instructions(instructions),
+                let availability = role == Role::Availability;
+                let sent =
+                    availability.then(|| RequestScreen::sent(ctx, theme, &requests, owner)).flatten();
+                let items = [
+                    Some(Display::avatar(avatar, AvatarPurpose::None)),
+                    Some(Display::table("Calendar", rows, Some(toggle))), sent,
+                    Some(Self::air_name(owner)),
+                    Some(Display::instructions(instructions)),
                 ];
-                PageType::display(&username, items, None, Bumper::None, Offset::Start)
+                let items = items.into_iter().flatten().collect();
+                let propose = {
+                    let settings = settings.clone();
+                    Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                        let form = RequestScreen::form(ctx, theme, &settings, owner);
+                        Flow::from_form(form).build(ctx, theme)(ctx, theme)
+                    })
+                };
+                let bumper = match availability {
+                    true => Bumper::custom("Propose a Meeting", propose),
+                    false => Bumper::None,
+                };
+                PageType::display(&username, items, None, bumper, Offset::Start)
             },
         )])
     }
@@ -212,11 +231,14 @@ impl PeopleScreen {
     fn shown(shown: bool) -> &'static str { if shown { "Shown" } else { "Hidden" } }
 
     /// What a default role means for sharing. Availability gets this user's busy times (`Busy`),
-    /// never events. Other roles get every new event; a bot added as a default is no different:
-    /// it gets only events made after it's added.
+    /// never events, and can send meeting requests. Other roles get every new event; a bot
+    /// added as a default is no different: it gets only events made after it's added.
     fn sharing(role: Role) -> &'static str {
         match role {
-            Role::Availability => "They see when you're busy, but no titles or details.",
+            Role::Availability => {
+                "They see when you're busy, but no titles or details. \
+                 Their meeting requests show in Invites."
+            }
             _ => "They'll get every new event you create, with this role.",
         }
     }
