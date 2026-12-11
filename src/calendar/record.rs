@@ -407,8 +407,11 @@ pub struct Agenda {
 impl Agenda {
     /// Keeps each of `records` that isn't deleted or replaced and passes the contacts-only
     /// filter: made by this user or a contact (someone with a profile on this device, or in
-    /// the People tab's defaults), not hidden in `settings`, and not in a shared calendar
-    /// (`Event::layer`) this user hasn't turned on. A record that says it replaces
+    /// the People tab's defaults), or by someone on the role list of a held event, with the
+    /// same Owners, that this user or a contact made. It must also not be hidden in `settings`
+    /// or in a shared calendar (`Event::layer`) this user hasn't turned on. The second rule
+    /// covers an Editor's detached occurrence or re-key, and only events that pass the first
+    /// rule vouch for anyone, so trust doesn't chain. A record that says it replaces
     /// another counts only if it keeps the old event's Owners and whoever made it could manage
     /// the old event's attendees; one that fails is ignored and the old one stays. If the old
     /// one isn't held here, there's nothing to replace and it shows as an event of its own.
@@ -418,11 +421,20 @@ impl Agenda {
         let contacts = ctx.air.instances::<Profile>().list().into_values()
             .filter_map(|profile| profile.pending().name)
             .chain(settings.defaults().keys().copied())
+            .chain([me])
             .collect::<BTreeSet<_>>();
         let states = records.into_iter().map(|record| {
             let state = record.pending().clone();
             (record, state)
         }).collect::<Vec<_>>();
+        // Each Owners and member pair from an event a contact made, deleted and replaced ones
+        // too: a re-key replaces the event that vouches for it.
+        let members = states.iter().filter(|(_, state)| contacts.contains(&state.created_on))
+            .flat_map(|(_, state)| {
+                let owners = state.event.owners();
+                state.event.attendees.iter().map(move |attendee| (owners.clone(), attendee.name))
+            })
+            .collect::<BTreeSet<_>>();
         let held = states.iter().map(|(_, state)| (state.id, state)).collect::<BTreeMap<_, _>>();
         let accepted = |state: &EventRecord| {
             state.replaces.and_then(|old| held.get(&old)).is_none_or(|old| {
@@ -437,7 +449,8 @@ impl Agenda {
         let visible = states.iter().map(|(record, state)| {
             let sender = state.created_on;
             !state.event.deleted && state.replaced_by.is_none() && !replaced.contains(&state.id)
-                && accepted(state) && (sender == me || contacts.contains(&sender))
+                && accepted(state)
+                && (contacts.contains(&sender) || members.contains(&(state.event.owners(), sender)))
                 && !settings.hidden(record.id(), sender)
         }).collect::<Vec<_>>();
         // Sorted by owner, start and id, so collecting keeps this user's role on each owner's
