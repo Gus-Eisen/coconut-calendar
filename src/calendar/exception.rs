@@ -36,6 +36,11 @@ impl Override {
     /// Nothing differs from the series.
     pub fn is_empty(&self) -> bool { *self == Override::default() }
 
+    /// Only the timing, for a `BusyBlock`. `None` if the timing isn't changed.
+    pub fn timing_only(&self) -> Option<Override> {
+        self.timing.map(|timing| Override { timing: Some(timing), ..Override::default() })
+    }
+
     /// The actions setting or clearing these changes needs: one per field that differs.
     pub fn actions(&self) -> Vec<Action> {
         [

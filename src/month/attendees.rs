@@ -7,7 +7,7 @@ use chk::{
 use chrono::NaiveDate;
 use ramp::prism::air::{Instance, Name};
 
-use crate::{Event, EventMessage, EventRecord, Response, Role, Settings};
+use crate::{Attendee, Event, EventMessage, EventRecord, Response, Role, Settings};
 
 use super::{EventScreen, PeopleScreen};
 
@@ -72,10 +72,6 @@ impl AttendeesScreen {
                     ListItem::avatar(avatar, &username, subtitle, None, confirm)
                 }).collect();
                 let mut items = vec![Display::list(None, rows, None)];
-                // Reads can't be limited, so only an Owner may hold a private event.
-                if manage && event.private() {
-                    items.push(Display::instructions("Private events can't be shared."));
-                }
                 if manage { items.push(Display::instructions("Tap someone to remove them.")); }
                 // On a repeating event, someone who may detach the occurrence on `date` first
                 // picks it or the whole series.
@@ -92,7 +88,7 @@ impl AttendeesScreen {
                         Flow::from_form(invite).build(ctx, theme)(ctx, theme)
                     }
                 };
-                let bumper = match (manage && !event.private(), detachable) {
+                let bumper = match (manage, detachable) {
                     (true, true) => {
                         let scope = EventScreen::scope(theme, date, open(Some(date)), open(None));
                         Bumper::custom("Invite people", Action::flow(scope))
@@ -112,7 +108,8 @@ impl AttendeesScreen {
     /// Invite people: pick people this device knows (or a new contact). Each joins as a Viewer:
     /// the event is shared with them, then added to its role list. People already on it, and
     /// this user, aren't offered, and are skipped on submit. With `occurrence`, they're invited
-    /// to that occurrence alone instead (see `EventRecord::detach_occurrence`).
+    /// to that occurrence alone instead (see `EventRecord::detach_occurrence`). A private event
+    /// can be shared this way: it's hidden only from people who get the Owner's calendar.
     fn invite(
         ctx: &mut Context, theme: &Theme, mut record: Instance<EventRecord>, event: &Event,
         settings: &Instance<Settings>, occurrence: Option<NaiveDate>,
@@ -149,7 +146,8 @@ impl AttendeesScreen {
             let me = ctx.air.me();
             for name in names.iter().copied().filter(|name| *name != me) {
                 let shareable = record.pending().event().is_some_and(|event| {
-                    event.role(name).is_none() && event.visible_to(Role::Viewer)
+                    event.role(name).is_none()
+                        && event.may_hold(&Attendee::invited(name, Role::Viewer))
                 });
                 if !shareable { continue; }
                 record.share(name);

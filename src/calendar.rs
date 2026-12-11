@@ -18,6 +18,8 @@ mod record;
 pub use record::*;
 mod settings;
 pub use settings::*;
+mod busy;
+pub use busy::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Category {
@@ -50,6 +52,11 @@ pub struct Attendee {
 }
 
 impl Attendee {
+    /// Someone invited to this one event with `role`, who hasn't answered yet.
+    pub fn invited(name: Name, role: Role) -> Attendee {
+        Attendee { name, role, response: Response::Pending, calendar: false }
+    }
+
     pub fn name(&self) -> Name { self.name }
     pub fn role(&self) -> Role { self.role }
     pub fn response(&self) -> Response { self.response }
@@ -255,20 +262,25 @@ impl Event {
             .map(|attendee| attendee.name).collect()
     }
 
-    /// Whether someone with `role` may be on this event. Whoever holds an instance can read all
-    /// of it, so a role that mustn't see the event in full can't hold it: Availability sees
-    /// only busy times (step 7), and only an Owner sees a private event.
-    pub fn visible_to(&self, role: Role) -> bool {
-        match role.visibility() {
+    /// Whether `attendee`'s entry may be on this event. Whoever holds an instance can read all
+    /// of it, so an entry that mustn't see the event in full can't hold it. Availability sees
+    /// only busy times, through `Busy`. A private event is hidden only from people who get the
+    /// Owner's calendar (`calendar: true`), so an Owner, or someone invited to it one by one,
+    /// may hold it.
+    pub fn may_hold(&self, attendee: &Attendee) -> bool {
+        match attendee.role.visibility() {
             Visibility::Private => true,
-            Visibility::Details => !self.private,
+            Visibility::Details => !self.private || !attendee.calendar,
             Visibility::FreeBusy | Visibility::None => false,
         }
     }
 
-    /// Whether the event may be private: only while everyone on it is an Owner.
+    /// Whether the event may be private: only while everyone who gets it through the Owner's
+    /// calendar (`calendar: true`) is an Owner.
     pub fn may_be_private(&self) -> bool {
-        self.attendees.iter().all(|attendee| attendee.role.visibility() == Visibility::Private)
+        self.attendees.iter().all(|attendee| {
+            !attendee.calendar || attendee.role.visibility() == Visibility::Private
+        })
     }
 
     /// Whether every occurrence has ended at `now`. A repeating event with no end never is. An

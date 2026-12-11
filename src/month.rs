@@ -6,7 +6,7 @@ use chrono_tz::Tz;
 use chk::profiles::Profile;
 use ramp::prism::{air::Instance, drawable::{Color, text::{Align, Text}}};
 
-use crate::{Agenda, Event, EventRecord, Occurrence, Response, Settings, Timing};
+use crate::{Agenda, Busy, Event, EventRecord, Response, Settings, Timing};
 
 mod attendees;
 mod detail;
@@ -21,15 +21,21 @@ pub use people::PeopleScreen;
 
 pub struct MonthScreen;
 impl MonthScreen {
-    /// Every visible event this user holds, their own and those shared with them. It rebuilds
-    /// when any event changes or arrives, when the settings change, and when a profile is added
-    /// (a new contact can make hidden events appear).
+    /// Every visible event this user holds, their own and those shared with them, and the busy
+    /// times of shown Availability layers. It rebuilds when any event or busy time changes or
+    /// arrives, when the settings change, and when a profile is added (a new contact can make
+    /// hidden events appear). Each build also brings this user's own `Busy` up to date.
     pub fn root(settings: Instance<Settings>) -> Root {
+        let watch = (
+            Watch::list::<EventRecord>(), Watch::list::<Busy>(), Watch::contract(settings),
+            Watch::list::<Profile>(),
+        );
         Root::custom(Page::watching(
-            (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
-            |ctx: &mut Context, theme: &Theme,
-             (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
-                let agenda = Agenda::new(ctx, records, &settings);
+            watch,
+            |ctx: &mut Context, theme: &Theme, (records, busy, settings, _)| {
+                let agenda = Agenda::new(ctx, records, busy, &settings);
+                // It compares with what's pending, so it sends nothing once it's up to date.
+                Busy::reconcile(ctx, &agenda, &settings);
                 let (now, first, zone) = (Utc::now(), Event::window_start(), Timing::device_zone());
                 let months = (0..13u32)
                     .map(|month| first + Months::new(month))
@@ -58,7 +64,12 @@ impl MonthScreen {
         let today = now.with_timezone(&zone).date_naive();
         let end = start + Months::new(1);
         let days = start.iter_days().take_while(|day| *day < end).map(|day| {
-            let summary = Self::summary(agenda.on(day, zone), day, now, zone)
+            // A busy block counts as an event titled "Busy".
+            let entries = agenda.on(day, zone).into_iter()
+                .map(|occurrence| (*occurrence.timing(), occurrence.title()))
+                .chain(agenda.busy_on(day, zone).into_iter().map(|(_, timing)| (timing, "Busy")))
+                .collect();
+            let summary = Self::summary(entries, day, now, zone)
                 .map(|summary| DayScreen::fit_label(theme, width, &summary, false));
             let weekday = match day == today {
                 true => format!("{} · Today", day.format("%A")),
@@ -71,32 +82,34 @@ impl MonthScreen {
         Display::list(Some(&start.format("%B %Y").to_string()), days, None)
     }
 
-    /// The day's row summary in `zone`: its one event, even after it has ended. With several,
-    /// the first timed event that hasn't ended at `now`, else (today or later) the first all-day
-    /// one, else "N events" once they've all ended. `None` for a day with no events. The tail of
-    /// an overnight event (timed, under 24 hours, started on an earlier day) isn't shown or
-    /// counted, so it only appears on the day it starts.
-    fn summary(mut occurrences: Vec<Occurrence<'_>>, day: NaiveDate, now: DateTime<Utc>, zone: Tz) -> Option<String> {
+    /// The day's row summary in `zone` from its `entries` (each occurrence's timing and title):
+    /// its one event, even after it has ended. With several, the first timed event that hasn't
+    /// ended at `now`, else (today or later) the first all-day one, else "N events" once
+    /// they've all ended. `None` for a day with no events. The tail of an overnight event
+    /// (timed, under 24 hours, started on an earlier day) isn't shown or counted, so it only
+    /// appears on the day it starts.
+    fn summary(mut entries: Vec<(Timing, &str)>, day: NaiveDate, now: DateTime<Utc>, zone: Tz) -> Option<String> {
         let today = now.with_timezone(&zone).date_naive();
-        occurrences.retain(|occurrence| !occurrence.timing().instants().is_some_and(|(start, end)| {
+        entries.retain(|(timing, _)| !timing.instants().is_some_and(|(start, end)| {
             end - start < TimeDelta::hours(24) && start.with_timezone(&zone).date_naive() < day
         }));
-        // `on` lists all-day events first, then timed ones by start, so `find` takes the first.
-        let shown = match occurrences.as_slice() {
+        // All-day events first, then timed ones by start, so `find` takes the first.
+        entries.sort_by_key(|(timing, _)| timing.instants().map(|(start, _)| start));
+        let shown = match entries.as_slice() {
             [] => return None,
-            [occurrence] => Some(occurrence),
-            occurrences => {
-                let unended = |occurrence: &&Occurrence| {
-                    occurrence.timing().instants().is_some_and(|(_, end)| end > now)
+            [entry] => Some(entry),
+            entries => {
+                let unended = |(timing, _): &&(Timing, &str)| {
+                    timing.instants().is_some_and(|(_, end)| end > now)
                 };
-                let all_day = |occurrence: &&Occurrence| occurrence.timing().instants().is_none();
-                occurrences.iter().find(unended)
-                    .or_else(|| occurrences.iter().find(all_day).filter(|_| day >= today))
+                let all_day = |(timing, _): &&(Timing, &str)| timing.instants().is_none();
+                entries.iter().find(unended)
+                    .or_else(|| entries.iter().find(all_day).filter(|_| day >= today))
             }
         };
-        let Some(occurrence) = shown else { return Some(format!("{} events", occurrences.len())) };
+        let Some((timing, title)) = shown else { return Some(format!("{} events", entries.len())) };
         // The start; on a later day of an event that started earlier, when it ends instead.
-        let time = match occurrence.timing().in_zone(zone) {
+        let time = match timing.in_zone(zone) {
             None => "All day".to_string(),
             Some((start, _)) if start.date() == day => Timing::format_short_time(start.time()),
             Some((_, end)) if end.date() == day => {
@@ -104,22 +117,34 @@ impl MonthScreen {
             }
             Some((_, end)) => format!("until {}", end.format("%-d %b")),
         };
-        Some(format!("{time} {}", occurrence.title()))
+        Some(format!("{time} {title}"))
     }
 }
 
 pub struct DayScreen;
 impl DayScreen {
     /// Every day on the month opens one, even with no events. Today and later days have a
-    /// Create Event button that starts the new-event flow on this day.
+    /// Create Event button that starts the new-event flow on this day. A shown Availability
+    /// layer's busy block is a row titled "Busy" with its owner and no detail page, among the
+    /// events: all-day ones first, then by start.
     pub fn flow(settings: Instance<Settings>, day: NaiveDate) -> Flow {
+        let watch = (
+            Watch::list::<EventRecord>(), Watch::list::<Busy>(), Watch::contract(settings),
+            Watch::list::<Profile>(),
+        );
         Flow::new(vec![Page::watching(
-            (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
-            move |ctx: &mut Context, theme: &Theme,
-                  (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
-                let zone = Timing::device_zone();
-                let agenda = Agenda::new(ctx, records, &settings);
-                let rows = agenda
+            watch,
+            move |ctx: &mut Context, theme: &Theme, (records, busy, settings, _)| {
+                let (zone, width) = (Timing::device_zone(), ctx.window.area().size.0);
+                let agenda = Agenda::new(ctx, records, busy, &settings);
+                let busy = agenda.busy_on(day, zone).into_iter().map(|(owner, timing)| {
+                    let owner = PeopleScreen::person(ctx, &settings, owner).1;
+                    let owner = Self::fit_label(theme, width, &owner, false);
+                    let time = Self::time_label(&timing, day, zone);
+                    let time = Self::fit_label(theme, width, &time, false);
+                    (timing, ListItem::plain("Busy", &owner, Some(&time), None))
+                }).collect::<Vec<_>>();
+                let mut rows = agenda
                     .on(day, zone)
                     .into_iter()
                     .map(|occurrence| {
@@ -131,7 +156,7 @@ impl DayScreen {
                             (None, Some(location)) => format!("{category} · {location}"),
                             (None, None) => category.to_string(),
                         };
-                        let (width, me) = (ctx.window.area().size.0, ctx.air.me());
+                        let me = ctx.air.me();
                         // An event from a calendar shared with this user starts with its owner;
                         // an invite not yet answered, or answered Tentative, says so.
                         let prefix = match (event.layer(me), event.invitation(me)) {
@@ -152,9 +177,14 @@ impl DayScreen {
                         let time = Self::fit_label(theme, width, &time, false);
                         let record = occurrence.record().clone();
                         let detail = EventScreen::flow(record, &settings, occurrence.date());
-                        ListItem::plain(&title, &subtitle, Some(&time), Some(detail))
+                        let row = ListItem::plain(&title, &subtitle, Some(&time), Some(detail));
+                        (*occurrence.timing(), row)
                     })
+                    .chain(busy)
                     .collect::<Vec<_>>();
+                // A stable sort keeps `on`'s order among the events.
+                rows.sort_by_key(|(timing, _)| timing.instants().map(|(start, _)| start));
+                let rows = rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>();
                 // Deleting or cancelling the day's last event leaves the page open with nothing.
                 let (items, offset) = match rows.is_empty() {
                     true => (Display::instructions("No events on this day."), Offset::Center),

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Action, Attendee, Category, Event, EventId, Exception, Override, Recurrence, Response, Role,
-    Settings, Timing,
+    Action, Attendee, Busy, Category, Event, EventId, Exception, Override, Recurrence, Response,
+    Role, Settings, Timing,
 };
 
 /// The first state of one event's instance. `id` is random, and AIR hashes the init into the
@@ -68,18 +68,19 @@ pub struct EventRecord {
 }
 
 impl EventRecord {
-    /// Makes a new event this user owns. Everyone in the People tab's defaults who may see it
-    /// is on it with their default role, and it's shared with them.
+    /// Makes a new event this user owns. Everyone in the People tab's defaults who may hold it
+    /// (`Event::may_hold`) is on it with their default role, and it's shared with them.
     pub fn create(ctx: &mut Context, settings: &Instance<Settings>, event: Event) -> Instance<EventRecord> {
         let me = ctx.air.me();
         let owner =
             Attendee { name: me, role: Role::Owner, response: Response::Accepted, calendar: false };
         let defaults = settings.pending().defaults().clone();
         let invited = defaults.into_iter()
-            .filter(|(name, role)| *name != me && event.visible_to(*role))
+            .filter(|(name, _)| *name != me)
             .map(|(name, role)| {
                 Attendee { name, role, response: Response::Pending, calendar: true }
-            });
+            })
+            .filter(|attendee| event.may_hold(attendee));
         let attendees = [owner].into_iter().chain(invited).collect();
         Self::open(ctx, Event { attendees, ..event }, None).1
     }
@@ -116,8 +117,8 @@ impl EventRecord {
     /// pending Viewer, shared with everyone on it; only then is the series told to drop that
     /// day. If that second message is lost, the occurrence shows twice, never zero times.
     /// `None`, sending nothing, unless this user may both delete and manage attendees on a
-    /// repeating, not private series that still has that occurrence, and at least one invitee
-    /// is new to it.
+    /// repeating series that still has that occurrence, and at least one invitee is new to it.
+    /// A private series' copy stays private: invitees aren't `calendar: true` entries.
     pub fn detach_occurrence(
         ctx: &mut Context, series: &mut Instance<EventRecord>, date: NaiveDate, invitees: &[Name],
     ) -> Option<Instance<EventRecord>> {
@@ -128,15 +129,13 @@ impl EventRecord {
             state.event.clone()
         };
         let manager = event.allows(me, &[Action::Delete, Action::Attendee]);
-        if event.recurrence.is_none() || !manager || event.private { return None; }
+        if event.recurrence.is_none() || !manager { return None; }
         // `None` if the rule doesn't pick `date` or the occurrence is cancelled or detached.
         let mut single = Event { recurrence: None, ..event.effective(date)? };
         let before = single.attendees.len();
         for name in invitees.iter().copied() {
-            if name != me && single.role(name).is_none() && single.visible_to(Role::Viewer) {
-                let invited = Attendee {
-                    name, role: Role::Viewer, response: Response::Pending, calendar: false,
-                };
+            let invited = Attendee::invited(name, Role::Viewer);
+            if name != me && single.role(name).is_none() && single.may_hold(&invited) {
                 single.attendees.push(invited);
             }
         }
@@ -147,17 +146,43 @@ impl EventRecord {
         Some(record)
     }
 
+    /// Stop sharing past events: takes `name` off every event this user holds that isn't
+    /// deleted, replaced or over, where they're on the role list but not as an Owner and this
+    /// user may manage attendees, each through `remove_attendee`. Returns how many. They keep
+    /// anything they already saw.
+    pub fn stop_sharing(ctx: &mut Context, name: Name) -> usize {
+        let (me, now) = (ctx.air.me(), Utc::now());
+        let mut count = 0;
+        for mut record in ctx.air.instances::<EventRecord>().list().into_values() {
+            let removable = {
+                let state = record.pending();
+                let event = &state.event;
+                state.replaced_by.is_none() && !event.deleted && !event.is_over(now)
+                    && event.role(name).is_some_and(|role| role != Role::Owner)
+                    && event.allows(me, &[Action::Attendee])
+            };
+            if removable {
+                Self::remove_attendee(ctx, &mut record, name);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// From `EventInit`; a re-key changes it.
+    pub fn id(&self) -> EventId { self.id }
     /// `None` once it's deleted.
     pub fn event(&self) -> Option<&Event> { (!self.event.deleted).then_some(&self.event) }
     /// Whether the event moved to a new instance.
     pub fn replaced(&self) -> bool { self.replaced_by.is_some() }
 
     /// Makes an instance holding `event` and shares it with everyone on its role list who may
-    /// see it, except this user: AIR panics if an instance is shared with its own identity.
+    /// hold it (`Event::may_hold`), except this user: AIR panics if an instance is shared with
+    /// its own identity.
     fn open(ctx: &mut Context, event: Event, replaces: Option<EventId>) -> (EventId, Instance<EventRecord>) {
         let (me, id) = (ctx.air.me(), EventId::random());
         let names = event.attendees.iter()
-            .filter(|attendee| attendee.name != me && event.visible_to(attendee.role))
+            .filter(|attendee| attendee.name != me && event.may_hold(attendee))
             .map(|attendee| attendee.name)
             .collect::<BTreeSet<_>>();
         let init = EventInit { id, event: Box::new(event), replaces };
@@ -321,15 +346,17 @@ impl EventRecord {
                 }
             }
             EventMessage::AddAttendee { name, role } => {
-                if role != Role::Owner && event.visible_to(role) && event.role(name).is_none() {
-                    let invited =
-                        Attendee { name, role, response: Response::Pending, calendar: false };
+                let invited = Attendee::invited(name, role);
+                if role != Role::Owner && event.may_hold(&invited) && event.role(name).is_none() {
                     event.attendees.push(invited);
                 }
             }
             EventMessage::SetAttendeeRole { name, role } => {
                 let current = event.role(name);
-                if role != Role::Owner && event.visible_to(role)
+                // Each of their entries keeps its `calendar`, so each must still fit.
+                let holds = event.attendees.iter().filter(|attendee| attendee.name == name)
+                    .all(|attendee| event.may_hold(&Attendee { role, ..*attendee }));
+                if role != Role::Owner && holds
                     && current.is_some_and(|current| current != Role::Owner) {
                     event.attendees.iter_mut().filter(|attendee| attendee.name == name)
                         .for_each(|attendee| attendee.role = role);
@@ -400,8 +427,11 @@ pub struct Agenda {
     /// Each with this user's answer if they're invited to it (`Event::invitation`).
     records: Vec<(Instance<EventRecord>, Event, Option<Response>)>,
     /// Everyone whose calendar is shared with this user, shown or not, with this user's role on
-    /// its event that starts latest.
+    /// its event that starts latest, or Availability if they share their busy times.
     layers: BTreeMap<Name, Role>,
+    /// The busy times of the shown Availability layers, as stand-in events (`Busy::events`),
+    /// each with its owner.
+    busy: Vec<(Name, Event)>,
 }
 
 impl Agenda {
@@ -415,7 +445,14 @@ impl Agenda {
     /// another counts only if it keeps the old event's Owners and whoever made it could manage
     /// the old event's attendees; one that fails is ignored and the old one stays. If the old
     /// one isn't held here, there's nothing to replace and it shows as an event of its own.
-    pub fn new(ctx: &mut Context, records: Vec<Instance<EventRecord>>, settings: &Instance<Settings>) -> Agenda {
+    ///
+    /// From `busy`, it keeps each contact's newest epoch that isn't retired, unless they're a
+    /// hidden sender. Each such owner is a layer with the Availability role, whatever their
+    /// events say, and their blocks show while that layer is turned on.
+    pub fn new(
+        ctx: &mut Context, records: Vec<Instance<EventRecord>>, busy: Vec<Instance<Busy>>,
+        settings: &Instance<Settings>,
+    ) -> Agenda {
         let me = ctx.air.me();
         let settings = settings.pending();
         let contacts = ctx.air.instances::<Profile>().list().into_values()
@@ -462,7 +499,23 @@ impl Agenda {
             })
             .collect::<Vec<_>>();
         layers.sort();
-        let layers = layers.into_iter().map(|(owner, _, _, role)| (owner, role)).collect();
+        let mut layers = layers.into_iter().map(|(owner, _, _, role)| (owner, role))
+            .collect::<BTreeMap<_, _>>();
+        // Sorted by owner and epoch, so collecting keeps each owner's newest.
+        let mut live = busy.iter().filter_map(|busy| {
+            let state = busy.pending();
+            let owner = state.owner();
+            let trusted = owner != me && contacts.contains(&owner)
+                && !settings.hidden(busy.id(), owner);
+            (trusted && !state.retired()).then(|| (owner, state.epoch(), state.events()))
+        }).collect::<Vec<_>>();
+        live.sort_by_key(|(owner, epoch, _)| (*owner, *epoch));
+        let live = live.into_iter().map(|(owner, _, events)| (owner, events))
+            .collect::<BTreeMap<_, _>>();
+        layers.extend(live.keys().map(|owner| (*owner, Role::Availability)));
+        let busy = live.into_iter().filter(|(owner, _)| settings.calendar_shown(*owner))
+            .flat_map(|(owner, events)| events.into_iter().map(move |event| (owner, event)))
+            .collect();
         let records = states.into_iter().zip(visible)
             .filter(|((_, state), visible)| {
                 *visible && state.event.layer(me).is_none_or(|owner| settings.calendar_shown(owner))
@@ -472,10 +525,30 @@ impl Agenda {
                 (record, state.event, response)
             })
             .collect();
-        Agenda { records, layers }
+        Agenda { records, layers, busy }
     }
 
     pub fn layers(&self) -> &BTreeMap<Name, Role> { &self.layers }
+
+    /// The events in this user's own calendar (`Event::layer` is `None`) that they haven't
+    /// declined, by `EventId`: the times `Busy::reconcile` blocks out.
+    pub fn own(&self, me: Name) -> Vec<(EventId, &Event)> {
+        self.records.iter()
+            .filter(|(_, event, response)| {
+                *response != Some(Response::Declined) && event.layer(me).is_none()
+            })
+            .map(|(record, event, _)| (record.pending().id(), event))
+            .collect()
+    }
+
+    /// The shown Availability layers' busy times on `date` in `zone`, each with its owner.
+    pub fn busy_on(&self, date: NaiveDate, zone: Tz) -> Vec<(Name, Timing)> {
+        self.busy.iter()
+            .flat_map(|(owner, event)| {
+                event.covering(date, zone).into_iter().map(move |(_, timing)| (*owner, timing))
+            })
+            .collect()
+    }
 
     /// The events this user is invited to one by one, with their answer, declined ones too.
     pub fn invites(&self) -> Vec<(&Instance<EventRecord>, &Event, Response)> {

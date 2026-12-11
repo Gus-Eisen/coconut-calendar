@@ -462,11 +462,13 @@ impl EventScreen {
         })
     }
 
-    /// Only an Owner sees a private event, so while anyone else is on it, this says why it
-    /// can't be made private instead of offering it.
+    /// Only Owners see a private event through the Owner's calendar, so while someone else who
+    /// gets the calendar is on it (`Event::may_be_private`), this says why it can't be made
+    /// private instead of offering it. Doing so would need a re-key.
     fn privacy(theme: &Theme, mut record: Instance<EventRecord>, event: &Event) -> Flow {
         if !event.private() && !event.may_be_private() {
-            let message = "Only Owners can see a private event. Remove the other attendees first.";
+            let message = "Only Owners see private events in a shared calendar. \
+                           Remove people who get your calendar from this event first.";
             let items = vec![Display::instructions(message)];
             let page = PageType::display("Privacy", items, None, Bumper::None, Offset::Center);
             return Flow::new(vec![Page::Static(Box::new(page))]);

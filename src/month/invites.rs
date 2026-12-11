@@ -19,7 +19,8 @@ impl InvitesScreen {
             (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
             |ctx: &mut Context, theme: &Theme,
              (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
-                let agenda = Agenda::new(ctx, records, &settings);
+                // Invites never show busy times.
+                let agenda = Agenda::new(ctx, records, vec![], &settings);
                 let (now, zone) = (Utc::now(), Timing::device_zone());
                 let width = ctx.window.area().size.0;
                 let mut invites = agenda.invites().into_iter()

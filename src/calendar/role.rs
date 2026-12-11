@@ -81,7 +81,8 @@ impl Role {
     }
 }
 
-/// How much of a calendar a role sees. Not enforced on reads yet (step 7).
+/// How much of a calendar a role sees. Reads can't be checked, so it's enforced by who is given
+/// which instance: see `Event::may_hold` and `Busy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
     None,

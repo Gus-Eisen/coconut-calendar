@@ -8,7 +8,7 @@ use ramp::prism::air::{Instance, Name};
 
 use std::collections::BTreeMap;
 
-use crate::{Agenda, EventRecord, Role, Settings, SettingsMessage};
+use crate::{Agenda, Busy, EventRecord, Role, Settings, SettingsMessage};
 
 use super::{DayScreen, EventScreen};
 
@@ -22,10 +22,13 @@ impl PeopleScreen {
     /// nothing to change or remove. Everyone else follows by username. The header shows this
     /// user's AIR name as a QR code, for Add Person's New contact on another device.
     pub fn root(settings: Instance<Settings>) -> Root {
+        let watch = (
+            Watch::list::<EventRecord>(), Watch::list::<Busy>(), Watch::contract(settings),
+            Watch::list::<Profile>(),
+        );
         Root::custom(Page::watching(
-            (Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>()),
-            |ctx: &mut Context, _theme: &Theme,
-             (records, settings, _): (Vec<Instance<EventRecord>>, Instance<Settings>, Vec<Instance<Profile>>)| {
+            watch,
+            |ctx: &mut Context, _theme: &Theme, (records, busy, settings, _)| {
                 let me = ctx.air.me();
                 let defaults = settings.pending().defaults().clone();
                 let mut people = [(me, Role::Owner)].into_iter().chain(defaults)
@@ -44,7 +47,7 @@ impl PeopleScreen {
                     };
                     ListItem::avatar(avatar, &username, &subtitle, None, flow)
                 }).collect();
-                let layers = Agenda::new(ctx, records, &settings).layers().clone();
+                let layers = Agenda::new(ctx, records, busy, &settings).layers().clone();
                 let mut shared = layers.into_iter().map(|(owner, role)| {
                     let (avatar, username) = Self::person(ctx, &settings, owner);
                     (owner, role, avatar, username)
@@ -137,10 +140,12 @@ impl PeopleScreen {
                 let (_, original) = Self::profile(ctx, name);
                 let rename = Self::rename(theme, settings.clone(), name, &username, original);
                 let rename = Flow::from_form(rename);
+                let stop = Self::stop_sharing(name, avatar.clone());
                 let remove = Self::remove(settings.clone(), name, avatar.clone(), &username);
                 let actions = vec![
                     ActionItem::new(Action::flow(rename), "Rename", Icons::Edit),
                     ActionItem::new(Action::flow(change), "Change role", Icons::Edit),
+                    ActionItem::new(Action::flow(stop), "Stop sharing", Icons::Close),
                     ActionItem::new(Action::flow(remove), "Remove", Icons::Delete),
                 ];
                 let items = vec![
@@ -155,7 +160,8 @@ impl PeopleScreen {
     }
 
     /// One calendar shared with this user: their `role` on it, whether its events show in the
-    /// month and day lists, and the owner's AIR name. It starts hidden.
+    /// month and day lists, and the owner's AIR name. It starts hidden. With Availability, what
+    /// shows is the owner's busy times.
     fn shared(settings: Instance<Settings>, owner: Name, role: Role) -> Flow {
         Flow::new(vec![Page::watching(
             (Watch::contract(settings), Watch::list::<Profile>()),
@@ -177,14 +183,18 @@ impl PeopleScreen {
                     toggling.send(message.clone());
                 });
                 let toggle = vec![ActionItem::new(toggle, label, icon)];
+                let instructions = match role {
+                    Role::Availability => "Turn it on to see when they're busy in your calendar.",
+                    _ => {
+                        "Turn it on to see their events in your calendar. \
+                         Your role comes from the events they've shared with you."
+                    }
+                };
                 let items = vec![
                     Display::avatar(avatar, AvatarPurpose::None),
                     Display::table("Calendar", rows, Some(toggle)),
                     Self::air_name(owner),
-                    Display::instructions(
-                        "Turn it on to see their events in your calendar. \
-                         Your role comes from the events they've shared with you.",
-                    ),
+                    Display::instructions(instructions),
                 ];
                 PageType::display(&username, items, None, Bumper::None, Offset::Start)
             },
@@ -201,13 +211,12 @@ impl PeopleScreen {
 
     fn shown(shown: bool) -> &'static str { if shown { "Shown" } else { "Hidden" } }
 
-    /// What a default role means for sharing. A bot added as a default is no different: it
-    /// gets only events made after it's added.
+    /// What a default role means for sharing. Availability gets this user's busy times (`Busy`),
+    /// never events. Other roles get every new event; a bot added as a default is no different:
+    /// it gets only events made after it's added.
     fn sharing(role: Role) -> &'static str {
         match role {
-            Role::Availability => {
-                "Availability sharing comes in a later step; no events are shared with them yet."
-            }
+            Role::Availability => "They see when you're busy, but no titles or details.",
             _ => "They'll get every new event you create, with this role.",
         }
     }
@@ -253,9 +262,11 @@ impl PeopleScreen {
                 unreachable!()
             };
             let role = Role::options()[*index];
+            let busy = (role == Role::Availability).then(|| Busy::current(ctx));
             for name in names.iter().copied().filter(|name| *name != ctx.air.me()) {
                 if !settings.pending().defaults().contains_key(&name) {
                     settings.send(SettingsMessage::SetDefault { name, role });
+                    if let Some(busy) = &busy { busy.share(name); }
                 }
             }
             FormComplete::None
@@ -315,17 +326,22 @@ impl PeopleScreen {
         Form::flow(theme, vec![name], None, None, submit)
     }
 
-    /// chk selects the first option, so put the current role there on this form.
+    /// chk selects the first option, so put the current role there on this form. Becoming
+    /// Availability shares this user's busy times with them; leaving it re-keys them
+    /// (`Busy::rekey`), so they stop getting updates.
     fn change_role(theme: &Theme, mut settings: Instance<Settings>, name: Name, current: Role) -> Form {
         let roles = std::iter::once(current)
             .chain(Role::options().into_iter().filter(|role| *role != current))
             .collect::<Vec<_>>();
         let options = roles.iter().map(|role| (role.label(), role.description())).collect();
         let input = FormItem::enumerator("Change Role", options);
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
+        let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
             let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
-            if roles[*index] != current && settings.pending().defaults().contains_key(&name) {
-                settings.send(SettingsMessage::SetDefault { name, role: roles[*index] });
+            let role = roles[*index];
+            if role != current && settings.pending().defaults().contains_key(&name) {
+                settings.send(SettingsMessage::SetDefault { name, role });
+                if role == Role::Availability { Busy::current(ctx).share(name); }
+                if current == Role::Availability { Busy::rekey(ctx, &settings); }
             }
             EventScreen::back()
         }) as Box<dyn FormSubmit>;
@@ -353,10 +369,49 @@ impl PeopleScreen {
         Form::flow(theme, vec![input], None, None, submit)
     }
 
+    /// Asks first. Stop sharing takes them off the events they hold that aren't over
+    /// (`EventRecord::stop_sharing`), then replaces this page with one that says how many.
+    /// Cancel closes only this one. It changes neither People nor `Busy`.
+    fn stop_sharing(name: Name, avatar: AvatarContent) -> Flow {
+        let done = avatar.clone();
+        let stop = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+            let message = match EventRecord::stop_sharing(ctx, name) {
+                0 => "No events to stop sharing.".to_string(),
+                1 => "1 event stopped sharing with them.".to_string(),
+                count => format!("{count} events stopped sharing with them."),
+            };
+            let avatar = done.clone();
+            FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
+                let items = vec![
+                    Display::avatar(avatar.clone(), AvatarPurpose::None),
+                    Display::confirmation_message(&message),
+                ];
+                let page =
+                    PageType::display("Stopped Sharing", items, None, Bumper::Done, Offset::Center);
+                Flow::new(vec![Page::Static(Box::new(page))]).build(ctx, theme)(ctx, theme)
+            })).run(ctx, theme)
+        });
+        let items = vec![
+            Display::avatar(avatar, AvatarPurpose::None),
+            Display::confirmation_message("Stop sharing past events?"),
+            Display::instructions(
+                "They'll be taken off every event that isn't over yet and that you can manage. \
+                 They keep anything they already saw.",
+            ),
+        ];
+        let bumper = Bumper::double("Stop sharing", stop, "Cancel", Action::None);
+        let page = PageType::display("Stop Sharing", items, None, bumper, Offset::Center);
+        Flow::new(vec![Page::Static(Box::new(page))])
+    }
+
     /// Asks first. Remove closes this page and the person's page under it; Cancel only this one.
+    /// Removing someone with the Availability role re-keys this user's busy times
+    /// (`Busy::rekey`), so they stop getting updates.
     fn remove(mut settings: Instance<Settings>, name: Name, avatar: AvatarContent, username: &str) -> Flow {
         let remove = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+            let role = settings.pending().defaults().get(&name).copied();
             settings.send(SettingsMessage::RemoveDefault { name });
+            if role == Some(Role::Availability) { Busy::rekey(ctx, &settings); }
             FormComplete::Return(Box::new(|ctx: &mut Context, theme: &Theme| {
                 EventScreen::back().run(ctx, theme)
             })).run(ctx, theme)
