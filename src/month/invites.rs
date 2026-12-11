@@ -6,15 +6,18 @@ use ramp::prism::air::Instance;
 use crate::{Agenda, EventRecord, MeetingRequest, Response, Settings, Timing};
 
 use super::{DayScreen, EventScreen, PeopleScreen};
+use super::proposal::ProposalScreen;
 use super::request::RequestScreen;
 
 /// The Invites tab: events this user was invited to one by one, never those from a shared
-/// calendar, and meeting requests from Availability members. Each row opens the event's or
-/// request's page, where it's answered.
+/// calendar, meeting requests from Availability members, and time proposals waiting for this
+/// user. Each row opens the event's, request's or proposal's page, where it's answered.
 pub struct InvitesScreen;
 impl InvitesScreen {
-    /// "Meeting requests" lists the requests waiting for an answer (`RequestScreen::received`).
-    /// "Waiting for you" lists the invites not yet answered, each with a dot, and "Answered"
+    /// "Meeting requests" lists the requests waiting for an answer (`RequestScreen::received`),
+    /// and "Time proposals" the proposals (`ProposalScreen::received`), read from the events
+    /// this page already watches. "Waiting for you" lists the invites not yet answered, each
+    /// with a dot, and "Answered"
     /// the rest, both soonest first by their next occurrence. Events that are over are left
     /// out. It rebuilds like the month, so adding the sender as a contact shows their invites.
     /// chk's `Watch` tuple takes at most 4, so this page can't watch anything more.
@@ -68,6 +71,11 @@ impl InvitesScreen {
                 if !requests.is_empty() {
                     let label = format!("Meeting requests ({})", requests.len());
                     lists.push(Display::list(Some(&label), requests, None));
+                }
+                let proposals = ProposalScreen::received(ctx, theme, &settings, &agenda);
+                if !proposals.is_empty() {
+                    let label = format!("Time proposals ({})", proposals.len());
+                    lists.push(Display::list(Some(&label), proposals, None));
                 }
                 if !waiting.is_empty() {
                     let label = format!("Waiting for you ({})", waiting.len());

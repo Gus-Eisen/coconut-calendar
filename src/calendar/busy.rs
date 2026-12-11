@@ -20,8 +20,13 @@ pub struct BusyBlock {
 }
 
 impl BusyBlock {
-    fn new(event: &Event) -> BusyBlock {
+    /// An occurrence `me` declined doesn't block their time, so it counts as cancelled.
+    fn new(event: &Event, me: Name) -> BusyBlock {
+        let declined = event.occurrence_responses.iter()
+            .filter(|(_, answers)| answers.get(&me) == Some(&Response::Declined))
+            .map(|(date, _)| (*date, Exception::Cancelled));
         let recurrence = event.recurrence.clone().map(|mut rule| {
+            // Collecting keeps the last entry for a date, so a declined one wins.
             let exceptions = std::mem::take(rule.exceptions_mut()).into_iter()
                 .filter_map(|(date, exception)| match exception {
                     Exception::Cancelled | Exception::Detached { .. } => {
@@ -31,6 +36,7 @@ impl BusyBlock {
                         Some((date, Exception::Changed(changes.timing_only()?)))
                     }
                 })
+                .chain(declined)
                 .collect();
             *rule.exceptions_mut() = exceptions;
             rule
@@ -116,7 +122,7 @@ impl Busy {
         if members.is_empty() { return; }
         // `apply` drops a block it can't show, so asking for one would send it on every build.
         let mut wanted = agenda.own(me).into_iter()
-            .map(|(id, event)| (id, BusyBlock::new(event)))
+            .map(|(id, event)| (id, BusyBlock::new(event, me)))
             .filter(|(_, block)| block.is_valid())
             .collect::<BTreeMap<_, _>>();
         let mut busy = Self::current(ctx);
@@ -191,10 +197,12 @@ impl Busy {
             recurrence: block.recurrence.clone(),
             category: Category::Personal,
             time_proposals: vec![],
+            occurrence_responses: BTreeMap::new(),
             private: false,
             deleted: false,
             created_by: self.owner,
             last_changed_by: self.owner,
+            created: 0,
         })).collect()
     }
 

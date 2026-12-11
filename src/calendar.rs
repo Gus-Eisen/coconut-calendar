@@ -84,6 +84,25 @@ impl Response {
     }
 }
 
+/// A new time someone suggested for the event, or for one occurrence of it. It changes nothing
+/// until every counterparty has agreed (`Event::waiting`). One per proposer and occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TimeProposal {
+    proposer: Name,
+    /// The original date of one occurrence; `None` for the whole event or series.
+    occurrence: Option<NaiveDate>,
+    timing: Timing,
+    /// The counterparties who have agreed so far. Proposing counts as agreeing.
+    approvals: BTreeSet<Name>,
+}
+
+impl TimeProposal {
+    pub fn proposer(&self) -> Name { self.proposer }
+    pub fn occurrence(&self) -> Option<NaiveDate> { self.occurrence }
+    pub fn timing(&self) -> &Timing { &self.timing }
+    pub fn approvals(&self) -> &BTreeSet<Name> { &self.approvals }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Event {
     title: String,
@@ -95,10 +114,15 @@ pub struct Event {
     recurrence: Option<Recurrence>,
     category: Category,
     time_proposals: Vec<TimeProposal>,
+    /// Answers to single occurrences, by original date, then attendee. Someone with no answer
+    /// for an occurrence has their whole-event `response`.
+    occurrence_responses: BTreeMap<NaiveDate, BTreeMap<Name, Response>>,
     private: bool,
     deleted: bool,
     created_by: Name,
     last_changed_by: Name,
+    /// When it was made, in UTC Unix seconds, by the creating device's clock. A re-key keeps it.
+    created: i64,
 }
 
 impl Event {
@@ -195,11 +219,13 @@ impl Event {
                 .flatten(),
             category: Category::options()[*category],
             time_proposals: vec![],
+            occurrence_responses: BTreeMap::new(),
             private: false,
             deleted: false,
-            // Placeholders: `apply` sets both from the sender.
+            // Placeholders: `apply` sets both from the sender, and `EventRecord::create` the time.
             created_by: Name::orange_me(),
             last_changed_by: Name::orange_me(),
+            created: 0,
         })
     }
 
@@ -212,9 +238,56 @@ impl Event {
     pub fn recurrence(&self) -> Option<&Recurrence> { self.recurrence.as_ref() }
     pub fn category(&self) -> Category { self.category }
     pub fn time_proposals(&self) -> &[TimeProposal] { &self.time_proposals }
+    pub fn occurrence_responses(&self) -> &BTreeMap<NaiveDate, BTreeMap<Name, Response>> {
+        &self.occurrence_responses
+    }
     pub fn private(&self) -> bool { self.private }
     pub fn created_by(&self) -> Name { self.created_by }
     pub fn last_changed_by(&self) -> Name { self.last_changed_by }
+
+    /// `name`'s answer for the occurrence whose original date is `date`, if they gave one,
+    /// else their whole-event answer (`Respond` sets every entry, so the first is it). `None`
+    /// if they're not on the role list.
+    pub fn response_for(&self, name: Name, date: Option<NaiveDate>) -> Option<Response> {
+        let whole = self.attendees.iter().find(|attendee| attendee.name == name)?.response;
+        let single = date.and_then(|date| self.occurrence_responses.get(&date)?.get(&name).copied());
+        Some(single.unwrap_or(whole))
+    }
+
+    /// Whether `name` has a say on `proposal`: an Owner, or someone invited to the event who
+    /// has accepted the time it would change (for one occurrence, their answer for it). Never
+    /// the proposer, and never someone who gets the event only through the Owner's calendar.
+    pub fn counterparty(&self, proposal: &TimeProposal, name: Name) -> bool {
+        let invited =
+            self.attendees.iter().any(|attendee| attendee.name == name && !attendee.calendar);
+        let accepted = self.response_for(name, proposal.occurrence) == Some(Response::Accepted);
+        name != proposal.proposer && match self.role(name) {
+            None => false,
+            Some(Role::Owner) => true,
+            Some(_) => invited && accepted,
+        }
+    }
+
+    /// Whether `name` has agreed to `proposal`. The Owners answer as one: once the proposer or
+    /// any Owner has agreed, they all have.
+    pub fn agreed(&self, proposal: &TimeProposal, name: Name) -> bool {
+        let owners = self.owners();
+        match owners.contains(&name) {
+            true => owners.contains(&proposal.proposer) || !owners.is_disjoint(&proposal.approvals),
+            false => name == proposal.proposer || proposal.approvals.contains(&name),
+        }
+    }
+
+    /// The counterparties who still have to agree to `proposal`, worked out now. The first
+    /// Owner stands for all of them. Empty once it can go through.
+    pub fn waiting(&self, proposal: &TimeProposal) -> BTreeSet<Name> {
+        let owner = self.owner().filter(|owner| !self.agreed(proposal, *owner));
+        let others = self.attendees.iter().map(|attendee| attendee.name).filter(|name| {
+            self.role(*name) != Some(Role::Owner) && self.counterparty(proposal, *name)
+                && !self.agreed(proposal, *name)
+        });
+        owner.into_iter().chain(others).collect()
+    }
 
     /// `name`'s role on this event: their entry in the role list, the most powerful one if
     /// the list repeats them. `None` if they're not on it.
@@ -465,6 +538,110 @@ impl Event {
         let recurrence = self.recurrence.as_mut()?;
         let picked = recurrence.occurs_on(date, start, recurrence.last(start));
         picked.then_some(recurrence.exceptions_mut())
+    }
+
+    /// Whether a repeating event has an occurrence on the original date `date` that can still
+    /// be answered or moved: the rule picks it, and it isn't cancelled or detached.
+    fn has_occurrence(&self, date: NaiveDate) -> bool {
+        self.recurrence.is_some() && self.occurrence(date).is_some()
+    }
+
+    /// `SetTiming`: keeps the repeat rule meaningful if the start date moves, and drops the
+    /// single changes and answers the moved rule no longer picks. Every open proposal is
+    /// cancelled. Ignored if `timing` isn't valid or the moved rule no longer fits (an `until`
+    /// before the new start).
+    fn retime(&mut self, timing: Timing) {
+        if !timing.is_valid() { return; }
+        let recurrence = self.retimed(&timing);
+        if recurrence.as_ref().is_some_and(|recurrence| !recurrence.is_valid(&timing)) { return; }
+        self.recurrence = recurrence.map(|recurrence| recurrence.pruned(timing.start_date()));
+        self.timing = timing;
+        self.time_proposals.clear();
+        self.prune_occurrences();
+    }
+
+    /// Drops the answers and proposals for single occurrences that are gone: cancelled,
+    /// detached, or no longer picked by the rule (all of them once it stops repeating).
+    fn prune_occurrences(&mut self) {
+        let answers = std::mem::take(&mut self.occurrence_responses);
+        self.occurrence_responses =
+            answers.into_iter().filter(|(date, _)| self.has_occurrence(*date)).collect();
+        let proposals = std::mem::take(&mut self.time_proposals);
+        self.time_proposals = proposals.into_iter()
+            .filter(|proposal| proposal.occurrence.is_none_or(|date| self.has_occurrence(date)))
+            .collect();
+    }
+
+    /// `ProposeTime`: replaces `proposer`'s open proposal for the same occurrence, then goes
+    /// through at once if no one else has a say. Ignored unless `timing` is valid, differs from
+    /// the time it would change, and could be applied: for one occurrence, a repeating event
+    /// still has it; for the whole series, the moved rule still fits.
+    fn propose(&mut self, proposer: Name, occurrence: Option<NaiveDate>, timing: Timing) {
+        let current = match occurrence {
+            None => self.retimed(&timing).is_none_or(|rule| rule.is_valid(&timing))
+                .then_some(self.timing),
+            Some(date) => self.has_occurrence(date).then(|| self.occurrence(date)).flatten(),
+        };
+        if !timing.is_valid() || current.is_none_or(|current| current == timing) { return; }
+        self.time_proposals.retain(|proposal| {
+            proposal.proposer != proposer || proposal.occurrence != occurrence
+        });
+        let approvals = BTreeSet::new();
+        self.time_proposals.push(TimeProposal { proposer, occurrence, timing, approvals });
+        self.settle();
+    }
+
+    /// `AnswerProposal` from `signer`, a counterparty who hasn't agreed yet: declining removes
+    /// the proposal, and agreeing may let it go through.
+    fn answer(&mut self, signer: Name, proposer: Name, occurrence: Option<NaiveDate>, agree: bool) {
+        let Some(index) = self.time_proposals.iter().position(|proposal| {
+            proposal.proposer == proposer && proposal.occurrence == occurrence
+        }) else {
+            return;
+        };
+        let proposal = &self.time_proposals[index];
+        if !self.counterparty(proposal, signer) || self.agreed(proposal, signer) { return; }
+        match agree {
+            true => {
+                self.time_proposals[index].approvals.insert(signer);
+                self.settle();
+            }
+            false => { self.time_proposals.remove(index); }
+        }
+    }
+
+    /// Applies every open proposal that no counterparty is still `waiting` on. Run after
+    /// anything that can change who they are or what they've said.
+    fn settle(&mut self) {
+        while let Some(index) =
+            self.time_proposals.iter().position(|proposal| self.waiting(proposal).is_empty()) {
+            let proposal = self.time_proposals.remove(index);
+            self.adopt(proposal);
+        }
+    }
+
+    /// Makes `proposal`'s time the event's, as `SetTiming` does (which cancels every other
+    /// proposal), or its occurrence's, as a `Changed` exception that keeps the occurrence's
+    /// other changes (and its other proposals go). A proposal that no longer fits is dropped.
+    fn adopt(&mut self, proposal: TimeProposal) {
+        let Some(date) = proposal.occurrence else {
+            self.retime(proposal.timing);
+            return;
+        };
+        let series = self.series_timing(date);
+        if let Some(exceptions) = self.exceptions_on(date) {
+            let mut changes = match exceptions.get(&date) {
+                Some(Exception::Cancelled | Exception::Detached { .. }) => return,
+                Some(Exception::Changed(changes)) => changes.clone(),
+                None => Override::default(),
+            };
+            changes.set_timing(proposal.timing, series);
+            match changes.is_empty() {
+                true => { exceptions.remove(&date); }
+                false => { exceptions.insert(date, Exception::Changed(changes)); }
+            }
+        }
+        self.time_proposals.retain(|other| other.occurrence != Some(date));
     }
 
     /// The occurrences covering `date` in `zone`, with their original dates. Only start dates

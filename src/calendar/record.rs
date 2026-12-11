@@ -1,6 +1,6 @@
 use chk::Context;
 use chk::profiles::Profile;
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Action, Attendee, Busy, Category, Event, EventId, Exception, Override, Recurrence, Response,
-    Role, Settings, Timing,
+    Role, Settings, TimeProposal, Timing,
 };
 
 /// The first state of one event's instance. `id` is random, and AIR hashes the init into the
@@ -51,6 +51,12 @@ pub enum EventMessage {
     MarkReplaced { by: EventId },
     /// The occurrence on its original date `date` moved to its own event, `by`.
     DetachOccurrence { date: NaiveDate, by: EventId },
+    /// The sender's own answer to the occurrence on its original date `date`.
+    RespondOccurrence { date: NaiveDate, response: Response },
+    /// Suggests `timing` for the whole event, or for the occurrence on its original date.
+    ProposeTime { occurrence: Option<NaiveDate>, timing: Timing },
+    /// A counterparty agrees to, or declines, `proposer`'s proposal for `occurrence`.
+    AnswerProposal { proposer: Name, occurrence: Option<NaiveDate>, agree: bool },
 }
 
 /// One event in its own AIR instance, shared with everyone on its role list. Deleting only
@@ -89,7 +95,7 @@ impl EventRecord {
             .chain(extra.into_iter().filter(|attendee| attendee.name != me))
             .filter(|attendee| event.may_hold(attendee));
         let attendees = [owner].into_iter().chain(invited).collect();
-        Self::open(ctx, Event { attendees, ..event }, None).1
+        Self::open(ctx, Event { attendees, created: Utc::now().timestamp(), ..event }, None).1
     }
 
     /// Takes `name` off the event. If the event is over, it just drops them. Otherwise it
@@ -125,7 +131,9 @@ impl EventRecord {
     /// day. If that second message is lost, the occurrence shows twice, never zero times.
     /// `None`, sending nothing, unless this user may both delete and manage attendees on a
     /// repeating series that still has that occurrence, and at least one invitee is new to it.
-    /// A private series' copy stays private: invitees aren't `calendar: true` entries.
+    /// A private series' copy stays private: invitees aren't `calendar: true` entries. The
+    /// attendees' answers for the occurrence become their answers to the new event, and its
+    /// open proposals become proposals for the whole new event, with their approvals.
     pub fn detach_occurrence(
         ctx: &mut Context, series: &mut Instance<EventRecord>, date: NaiveDate, invitees: &[Name],
     ) -> Option<Instance<EventRecord>> {
@@ -139,6 +147,16 @@ impl EventRecord {
         if event.recurrence.is_none() || !manager { return None; }
         // `None` if the rule doesn't pick `date` or the occurrence is cancelled or detached.
         let mut single = Event { recurrence: None, ..event.effective(date)? };
+        let answers = event.occurrence_responses.get(&date).cloned().unwrap_or_default();
+        for attendee in &mut single.attendees {
+            if let Some(response) = answers.get(&attendee.name) { attendee.response = *response; }
+        }
+        single.occurrence_responses = BTreeMap::new();
+        single.time_proposals = event.time_proposals.iter()
+            .filter(|proposal| proposal.occurrence == Some(date))
+            .map(|proposal| TimeProposal { occurrence: None, ..proposal.clone() })
+            .collect();
+        single.created = Utc::now().timestamp();
         let before = single.attendees.len();
         for name in invitees.iter().copied() {
             let invited = Attendee::invited(name, Role::Viewer);
@@ -200,9 +218,12 @@ impl EventRecord {
 
     /// `init`'s copy of the sent event, cleaned as the edit messages clean their values. One
     /// that can't be stored (blank title, invalid timing or repeat rule) is kept deleted, since
-    /// `init` can't refuse it. A new event can't start with exceptions, and `signer` becomes its
-    /// creator, and its Owner if it names none. A re-key (`rekey`) keeps its exceptions that
-    /// still fit, its creator and its role list exactly as sent.
+    /// `init` can't refuse it. A new event can't start with exceptions or answers to single
+    /// occurrences, and `signer` becomes its creator, and its Owner if it names none. A re-key
+    /// (`rekey`) keeps its exceptions and single answers that still fit, its creator and its
+    /// role list exactly as sent. Proposals are kept if their timing is valid and their
+    /// proposer may still propose (a detached occurrence brings its own), and any that
+    /// everyone has already agreed to go through.
     fn first(event: Event, signer: Name, rekey: bool) -> Event {
         let exceptions =
             event.recurrence.as_ref().is_some_and(|rule| !rule.exceptions().is_empty());
@@ -238,19 +259,34 @@ impl EventRecord {
             link: event.link.as_deref().and_then(Event::optional),
             attendees,
             recurrence,
-            time_proposals: vec![],
+            occurrence_responses: if rekey { event.occurrence_responses } else { BTreeMap::new() },
             deleted: !valid,
             created_by: if rekey { event.created_by } else { signer },
             last_changed_by: signer,
             ..event
         };
-        Event { private: event.private && event.may_be_private(), ..event }
+        let mut event = Event { private: event.private && event.may_be_private(), ..event };
+        let proposals = std::mem::take(&mut event.time_proposals);
+        // A deleted event's rule may be invalid, and working out its occurrences could panic.
+        if event.deleted {
+            event.occurrence_responses.clear();
+            return event;
+        }
+        event.time_proposals = proposals.into_iter()
+            .filter(|proposal| {
+                proposal.timing.is_valid() && event.allows(proposal.proposer, &[Action::ProposeTime])
+            })
+            .collect();
+        event.prune_occurrences();
+        event.settle();
+        event
     }
 
     /// What `message` needs the sender's role to allow. Changing or restoring an occurrence
     /// needs one action per field it sets or clears, and detaching one needs both `Delete` and
     /// `Attendee`. Empty (so it's ignored) for restoring an occurrence that wasn't changed, a
-    /// change that sets nothing, and `Respond`, which `apply` checks on its own.
+    /// change that sets nothing, and the answers (`Respond`, `RespondOccurrence` and
+    /// `AnswerProposal`), which `apply` checks on its own.
     fn actions(&self, message: &EventMessage) -> Vec<Action> {
         let action = match message {
             EventMessage::Delete | EventMessage::CancelOccurrence { .. } => Action::Delete,
@@ -270,8 +306,10 @@ impl EventRecord {
             | EventMessage::MarkReplaced { .. } => Action::Attendee,
             // Only an Owner changes roles.
             EventMessage::SetAttendeeRole { .. } => Action::Members,
-            EventMessage::Respond { .. } => return vec![],
+            EventMessage::Respond { .. } | EventMessage::RespondOccurrence { .. }
+            | EventMessage::AnswerProposal { .. } => return vec![],
             EventMessage::DetachOccurrence { .. } => return vec![Action::Delete, Action::Attendee],
+            EventMessage::ProposeTime { .. } => Action::ProposeTime,
         };
         vec![action]
     }
@@ -286,20 +324,7 @@ impl EventRecord {
             EventMessage::SetTitle { title } => {
                 if let Some(title) = Event::optional(&title) { event.title = title; }
             }
-            EventMessage::SetTiming { timing } => {
-                if !timing.is_valid() { return; }
-                // Keep the repeat rule meaningful if the start date moves. If it no longer fits
-                // (an `until` before the new start), the whole message is ignored.
-                let recurrence = event.retimed(&timing);
-                if recurrence.as_ref().is_some_and(|recurrence| !recurrence.is_valid(&timing)) {
-                    return;
-                }
-                // Single changes the new rule no longer picks are dropped.
-                event.recurrence =
-                    recurrence.map(|recurrence| recurrence.pruned(timing.start_date()));
-                event.timing = timing;
-                event.time_proposals.clear();
-            }
+            EventMessage::SetTiming { timing } => event.retime(timing),
             EventMessage::SetLocation { location } => {
                 event.location = location.as_deref().and_then(Event::optional);
             }
@@ -314,20 +339,24 @@ impl EventRecord {
                 if !private || event.may_be_private() { event.private = private; }
             }
             EventMessage::SetRecurrence { recurrence } => {
-                let Some(mut recurrence) = recurrence else {
-                    event.recurrence = None;
-                    return;
+                let recurrence = match recurrence {
+                    None => None,
+                    Some(mut recurrence) => {
+                        // Exceptions only change through their own messages, so the event's own
+                        // are kept and any sent here are ignored.
+                        let exceptions = event.recurrence.as_ref()
+                            .map(|current| current.exceptions().clone()).unwrap_or_default();
+                        *recurrence.exceptions_mut() = exceptions;
+                        let recurrence = recurrence.normalised();
+                        if !recurrence.is_valid(&event.timing) { return; }
+                        // Single changes the new rule no longer picks are dropped.
+                        Some(recurrence.pruned(event.timing.start_date()))
+                    }
                 };
-                // Exceptions only change through their own messages, so the event's own are kept
-                // and any sent here are ignored.
-                let exceptions = event.recurrence.as_ref()
-                    .map(|current| current.exceptions().clone()).unwrap_or_default();
-                *recurrence.exceptions_mut() = exceptions;
-                let recurrence = recurrence.normalised();
-                if recurrence.is_valid(&event.timing) {
-                    // Single changes the new rule no longer picks are dropped.
-                    event.recurrence = Some(recurrence.pruned(event.timing.start_date()));
-                }
+                event.recurrence = recurrence;
+                // Proposals for the whole series were made under the old rule.
+                event.time_proposals.retain(|proposal| proposal.occurrence.is_some());
+                event.prune_occurrences();
             }
             EventMessage::CancelOccurrence { date } => {
                 // A detached occurrence keeps its link to the event it moved to.
@@ -335,8 +364,10 @@ impl EventRecord {
                     && !matches!(exceptions.get(&date), Some(Exception::Detached { .. })) {
                     exceptions.insert(date, Exception::Cancelled);
                 }
+                event.prune_occurrences();
             }
             EventMessage::ChangeOccurrence { date, changes } => {
+                let before = event.occurrence(date);
                 // Cancelling and detaching are permanent, so such an occurrence can't be changed.
                 if let Some(changes) = changes.normalised()
                     && let Some(exceptions) = event.exceptions_on(date)
@@ -344,6 +375,11 @@ impl EventRecord {
                         exceptions.get(&date), Some(Exception::Cancelled | Exception::Detached { .. })
                     ) {
                     exceptions.insert(date, Exception::Changed(changes));
+                }
+                // Answers and proposals for a moved occurrence were about its old time.
+                if event.occurrence(date) != before {
+                    event.occurrence_responses.remove(&date);
+                    event.time_proposals.retain(|proposal| proposal.occurrence != Some(date));
                 }
             }
             EventMessage::RestoreOccurrence { date } => {
@@ -377,16 +413,32 @@ impl EventRecord {
             EventMessage::Respond { response } => {
                 event.attendees.iter_mut().filter(|attendee| attendee.name == signer)
                     .for_each(|attendee| attendee.response = response);
+                // Someone who stops accepting has no say, so a proposal may now go through.
+                event.settle();
             }
             EventMessage::MarkReplaced { by } => self.replaced_by = Some(by),
             EventMessage::DetachOccurrence { date, by } => {
-                // The occurrence's own changes were copied into `by`; the first detach wins.
+                // The occurrence's own changes, answers and proposals were copied into `by`; the
+                // first detach wins.
                 if let Some(exceptions) = event.exceptions_on(date)
                     && !matches!(
                         exceptions.get(&date), Some(Exception::Cancelled | Exception::Detached { .. })
                     ) {
                     exceptions.insert(date, Exception::Detached { by });
                 }
+                event.prune_occurrences();
+            }
+            EventMessage::RespondOccurrence { date, response } => {
+                if event.has_occurrence(date) {
+                    event.occurrence_responses.entry(date).or_default().insert(signer, response);
+                    event.settle();
+                }
+            }
+            EventMessage::ProposeTime { occurrence, timing } => {
+                event.propose(signer, occurrence, timing);
+            }
+            EventMessage::AnswerProposal { proposer, occurrence, agree } => {
+                event.answer(signer, proposer, occurrence, agree);
             }
         }
     }
@@ -397,7 +449,7 @@ impl Contract for EventRecord {
     type Message = EventMessage;
     type Result = ();
 
-    fn id() -> Id { Id::hash("CoconutEventV6") }
+    fn id() -> Id { Id::hash("CoconutEventV7") }
 
     /// `metadata.signer` made this instance; on a re-key that may be an Editor, so it gets no
     /// role from that.
@@ -408,33 +460,45 @@ impl Contract for EventRecord {
     }
 
     /// AIR checked the signature, so `metadata.signer` is the sender. Their role on the role
-    /// list must allow every action the message needs, or it's ignored whole; `Respond` only
-    /// needs them on the list. A replaced event ignores everything, and no one removes their own
-    /// row (an Owner can't be removed anyway, so this stops Editors).
+    /// list must allow every action the message needs, or it's ignored whole; the answers
+    /// (`Respond`, `RespondOccurrence`, `AnswerProposal`) only need them on the list. A replaced
+    /// event ignores everything, and no one removes their own row (an Owner can't be removed
+    /// anyway, so this stops Editors).
     fn apply(&mut self, message: EventMessage, metadata: Metadata) {
         let signer = metadata.signer;
         if self.replaced_by.is_some() { return; }
         if matches!(message, EventMessage::RemoveAttendee { name } if name == signer) { return; }
         let Some(role) = self.event.role(signer) else { return };
-        let respond = matches!(message, EventMessage::Respond { .. });
+        let answer = matches!(
+            message,
+            EventMessage::Respond { .. } | EventMessage::RespondOccurrence { .. }
+            | EventMessage::AnswerProposal { .. }
+        );
+        let quiet = answer || matches!(message, EventMessage::ProposeTime { .. });
         let actions = self.actions(&message);
         let allowed = !actions.is_empty() && actions.into_iter().all(|action| role.allows(action));
-        if !respond && !allowed { return; }
-        // The event as it was, so `last_changed_by` only moves if the message changed it. An
-        // attendee's answer isn't a change to the event.
+        if !answer && !allowed { return; }
+        // The event as it was, so `last_changed_by` only moves if the message changed it.
+        // Answering and proposing aren't changes to the event, unless a proposal goes through.
         let before = self.event.clone();
         self.change(message, signer);
-        if !respond && self.event != before { self.event.last_changed_by = signer; }
+        let changed = match quiet {
+            true => self.event.timing != before.timing || self.event.recurrence != before.recurrence,
+            false => self.event != before,
+        };
+        if changed { self.event.last_changed_by = signer; }
     }
 }
 
 /// The events the month and day views and Invites show, read once per page build so each day
 /// doesn't borrow every instance again.
 pub struct Agenda {
+    /// This user.
+    me: Name,
     /// Each with this user's answer if they're invited to it (`Event::invitation`).
     records: Vec<(Instance<EventRecord>, Event, Option<Response>)>,
     /// Everyone whose calendar is shared with this user, shown or not, with this user's role on
-    /// its event that starts latest, or Availability if they share their busy times.
+    /// its newest event, or Availability if they share their busy times.
     layers: BTreeMap<Name, Role>,
     /// The busy times of the shown Availability layers, as stand-in events (`Busy::events`),
     /// each with its owner.
@@ -498,16 +562,16 @@ impl Agenda {
                 && (contacts.contains(&sender) || members.contains(&(state.event.owners(), sender)))
                 && !settings.hidden(record.id(), sender)
         }).collect::<Vec<_>>();
-        // Sorted by owner, start and id, so collecting keeps this user's role on each owner's
-        // event that starts latest (the larger id on a tie). Events store no creation time.
+        // Sorted by owner, creation time, start and id, so collecting keeps this user's role on
+        // each owner's newest event (the later start, then the larger id, on a tie).
         let mut layers = states.iter().zip(&visible).filter(|(_, visible)| **visible)
             .filter_map(|((_, state), _)| {
                 let (event, start) = (&state.event, state.event.timing.starts(Tz::UTC));
-                Some((event.layer(me)?, start, state.id, event.role(me)?))
+                Some((event.layer(me)?, event.created, start, state.id, event.role(me)?))
             })
             .collect::<Vec<_>>();
         layers.sort();
-        let mut layers = layers.into_iter().map(|(owner, _, _, role)| (owner, role))
+        let mut layers = layers.into_iter().map(|(owner, .., role)| (owner, role))
             .collect::<BTreeMap<_, _>>();
         // Sorted by owner and epoch, so collecting keeps each owner's newest.
         let mut live = busy.iter().filter_map(|busy| {
@@ -539,7 +603,7 @@ impl Agenda {
             .filter(|(_, (id, _))| !shown.contains(id))
             .map(|(owner, (_, event))| (owner, event))
             .collect();
-        Agenda { records, layers, busy }
+        Agenda { me, records, layers, busy }
     }
 
     pub fn layers(&self) -> &BTreeMap<Name, Role> { &self.layers }
@@ -580,16 +644,37 @@ impl Agenda {
             .collect()
     }
 
-    /// Occurrences on `date` in the viewer's time zone `zone`, including every occurrence of a
-    /// repeating event that covers it: all-day ones first, then by start. Events this user
-    /// declined are left out.
-    pub fn on(&self, date: NaiveDate, zone: Tz) -> Vec<Occurrence<'_>> {
-        let mut occurrences = self.records.iter()
-            .filter(|(.., response)| *response != Some(Response::Declined))
+    /// The open time proposals waiting for this user's answer, on events that aren't over at
+    /// `now`: they're a counterparty (`Event::counterparty`) and haven't agreed yet.
+    pub fn proposals(&self, now: DateTime<Utc>) -> Vec<(&Instance<EventRecord>, &Event, &TimeProposal)> {
+        let me = self.me;
+        self.records.iter()
+            .filter(|(_, event, _)| !event.is_over(now))
             .flat_map(|(record, event, _)| {
-                event.covering(date, zone).into_iter().map(move |(original, timing)| {
-                    Occurrence { record, event, date: original, timing }
-                })
+                event.time_proposals.iter().map(move |proposal| (record, event, proposal))
+            })
+            .filter(|(_, event, proposal)| {
+                event.counterparty(proposal, me) && !event.agreed(proposal, me)
+            })
+            .collect()
+    }
+
+    /// Occurrences on `date` in the viewer's time zone `zone`, including every occurrence of a
+    /// repeating event that covers it: all-day ones first, then by start. Occurrences of events
+    /// this user was invited to and declined are left out: their answer for that occurrence,
+    /// else for the whole event.
+    pub fn on(&self, date: NaiveDate, zone: Tz) -> Vec<Occurrence<'_>> {
+        let me = self.me;
+        let mut occurrences = self.records.iter()
+            .flat_map(|(record, event, response)| {
+                event.covering(date, zone).into_iter()
+                    .filter(move |(original, _)| {
+                        response.is_none()
+                            || event.response_for(me, Some(*original)) != Some(Response::Declined)
+                    })
+                    .map(move |(original, timing)| {
+                        Occurrence { record, event, date: original, timing }
+                    })
             })
             .collect::<Vec<_>>();
         occurrences.sort_by_key(|occurrence| occurrence.timing.instants().map(|(start, _)| start));

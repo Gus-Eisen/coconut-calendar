@@ -15,6 +15,7 @@ mod invites;
 pub use invites::InvitesScreen;
 mod new_event;
 pub use new_event::NewEvent;
+mod proposal;
 mod request;
 mod schedule;
 mod people;
@@ -159,8 +160,11 @@ impl DayScreen {
                         };
                         let me = ctx.air.me();
                         // An event from a calendar shared with this user starts with its owner;
-                        // an invite not yet answered, or answered Tentative, says so.
-                        let prefix = match (event.layer(me), event.invitation(me)) {
+                        // an invite not yet answered, or answered Tentative, says so (the answer
+                        // for this occurrence, else for the whole event).
+                        let answer = event.invitation(me)
+                            .and_then(|_| event.response_for(me, Some(occurrence.date())));
+                        let prefix = match (event.layer(me), answer) {
                             (Some(owner), _) => Some(PeopleScreen::person(ctx, &settings, owner).1),
                             (None, Some(Response::Pending)) => Some("Invited".to_string()),
                             (None, Some(Response::Tentative)) => Some("Tentative".to_string()),

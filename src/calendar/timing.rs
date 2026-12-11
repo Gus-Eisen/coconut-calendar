@@ -2,11 +2,10 @@ use chk::State;
 use chrono::offset::LocalResult;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
-use ramp::prism::air::{Id, Name};
+use ramp::prism::air::Id;
 use serde::{Deserialize, Serialize};
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 
 use super::Event;
 
@@ -187,12 +186,4 @@ impl Timing {
             LocalResult::None => Self::instant(local.checked_add_signed(TimeDelta::hours(1))?, zone),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TimeProposal {
-    proposer: Name,
-    occurrence: Option<NaiveDate>,
-    timing: Timing,
-    approvals: BTreeSet<Name>,
 }

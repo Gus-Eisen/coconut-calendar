@@ -73,8 +73,7 @@ impl Role {
 
     pub fn allows(self, action: Action) -> bool {
         match self {
-            Role::Availability => action == Action::ProposeTime,
-            Role::Viewer => false,
+            Role::Availability | Role::Viewer => action == Action::ProposeTime,
             Role::Editor => !matches!(action, Action::Privacy | Action::Members),
             Role::Owner => true,
         }

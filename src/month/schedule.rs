@@ -1,12 +1,12 @@
 use chk::{
-    Context, Display, Flow, Form, FormComplete, FormItem, FormSubmit, FormValidState,
-    NumberVariant, Review, State, TableItem, Theme,
+    Context, Display, Flow, Form, FormComplete, FormItem, FormSubmit, FormValidState, Icons,
+    NumberVariant, Review, State, Success, TableItem, Theme,
 };
 use chrono::{NaiveDate, NaiveTime};
 use chrono_tz::Tz;
 use ramp::prism::air::Instance;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::{Event, EventMessage, EventRecord, Recurrence, Repeat, Timing};
@@ -39,28 +39,11 @@ impl ChangeTime {
                 // Timed steps use the event's own zone; an all-day event has none, so it becomes
                 // timed in the device's. The step titles don't name the zone (chk cuts long
                 // titles short); the review does.
-                let (zone, steps) = match index {
-                    0 => {
-                        let zone = match current {
-                            Timing::Timed { time_zone, .. } => time_zone,
-                            Timing::AllDay { .. } => Timing::device_zone(),
-                        };
-                        let steps = vec![
-                            FormTimes::date_step("Date", times.clone()),
-                            FormTimes::start_step("Start Time", times.clone()),
-                            FormTimes::end_date_step("End Date", times.clone()),
-                            FormTimes::end_time_step(times, zone),
-                        ];
-                        (zone, steps)
-                    }
-                    _ => {
-                        let steps = vec![
-                            FormTimes::date_step("First Day", times.clone()),
-                            FormTimes::end_date_step("Last Day", times),
-                        ];
-                        (Timing::device_zone(), steps)
-                    }
+                let zone = match current {
+                    Timing::Timed { time_zone, .. } => time_zone,
+                    Timing::AllDay { .. } => Timing::device_zone(),
                 };
+                let steps = Self::steps(index == 0, times, zone);
                 let form = Self::flow(theme, edit, zone, steps, ctx.window.area().size.0);
                 Flow::from_form(form).build(ctx, theme)(ctx, theme)
             }))
@@ -69,6 +52,61 @@ impl ChangeTime {
         let now = format!("Now: {}", EventScreen::when(&current, Timing::device_zone()));
         let kinds = vec![("Timed", now.as_str()), ("All-day", "Whole days, no times")];
         Form::flow(theme, vec![FormItem::enumerator("Timing", kinds)], None, None, submit)
+    }
+
+    /// Propose new time, for anyone who may propose (`Action::ProposeTime`): the same steps as
+    /// Change time for the event's kind, with no Timed / All-day picker, then a Current /
+    /// Proposed review and Success. Timed steps use the event's own zone. For the whole series
+    /// the start can't move past the repeat's Until. Submit sends `ProposeTime` unless the
+    /// steps fail their checks or the time is unchanged; the event changes only once everyone
+    /// with a say agrees.
+    pub fn proposal(theme: &Theme, mut record: Instance<EventRecord>, series: &Event, scope: Scope, width: f32) -> Form {
+        let (current, latest, occurrence) = match scope {
+            Scope::Series => {
+                (*series.timing(), series.recurrence().and_then(Recurrence::until), None)
+            }
+            Scope::Occurrence(date) => {
+                (series.occurrence(date).unwrap_or(*series.timing()), None, Some(date))
+            }
+        };
+        let times = Rc::new(RefCell::new(FormTimes { latest, ..FormTimes::default() }));
+        let (timed, zone) = match current {
+            Timing::Timed { time_zone, .. } => (true, time_zone),
+            Timing::AllDay { .. } => (false, Timing::device_zone()),
+        };
+        let review_theme = theme.clone();
+        let review = move |states: &Vec<State>| {
+            let proposed = match Timing::from_states(states, zone) {
+                None => return vec![Display::instructions("Go back and check the dates and times.")],
+                Some(timing) if timing == current => {
+                    let message = "That's the current time. Go back and pick a new one.";
+                    return vec![Display::instructions(message)];
+                }
+                Some(timing) => timing,
+            };
+            let table = |label: &str, timing: &Timing| {
+                Self::table(label, timing, &review_theme, width)
+            };
+            vec![table("Current", &current), table("Proposed", &proposed)]
+        };
+        // The success page gets no `Context`, so submit tells it whether it sent.
+        let sent = Rc::new(Cell::new(false));
+        let sending = sent.clone();
+        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
+            let timing = Timing::from_states(states, zone).filter(|timing| *timing != current);
+            if let Some(timing) = timing {
+                record.send(EventMessage::ProposeTime { occurrence, timing });
+            }
+            sending.set(timing.is_some());
+            FormComplete::None
+        }) as Box<dyn FormSubmit>;
+        let success = move |_states: Vec<State>| match sent.get() {
+            true => (Icons::Checkmark, "New time proposed".to_string()),
+            false => (Icons::Error, "Time not proposed.".to_string()),
+        };
+        let review = Review::new("Propose Time Review", review);
+        let success = Success::new("Time Proposed", success);
+        Form::flow(theme, Self::steps(timed, times, zone), Some(review), Some(success), submit)
     }
 
     /// Continue sends `set_timing` (whole series) or `change_occurrence` (one occurrence)
@@ -129,6 +167,23 @@ impl ChangeTime {
                     ("Time zone", time_zone.name().to_string()),
                 ]
             }
+        }
+    }
+
+    /// The timing steps for one kind: Date, Start Time, End Date and End Time in `zone` when
+    /// `timed`, else First Day and Last Day.
+    fn steps(timed: bool, times: Rc<RefCell<FormTimes>>, zone: Tz) -> Vec<FormItem> {
+        match timed {
+            true => vec![
+                FormTimes::date_step("Date", times.clone()),
+                FormTimes::start_step("Start Time", times.clone()),
+                FormTimes::end_date_step("End Date", times.clone()),
+                FormTimes::end_time_step(times, zone),
+            ],
+            false => vec![
+                FormTimes::date_step("First Day", times.clone()),
+                FormTimes::end_date_step("Last Day", times),
+            ],
         }
     }
 

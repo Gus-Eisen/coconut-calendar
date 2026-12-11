@@ -3,6 +3,8 @@ use chrono::{DateTime, Utc};
 use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeMap;
+
 use super::{Attendee, Category, Event, EventId, EventRecord, Response, Role, Settings, Timing};
 
 /// The first state of one meeting request's instance. `id` is random, and AIR hashes the init
@@ -80,11 +82,13 @@ impl MeetingRequest {
             recurrence: None,
             category: Category::Personal,
             time_proposals: vec![],
+            occurrence_responses: BTreeMap::new(),
             private: false,
             deleted: false,
-            // Placeholders: `apply` sets both from the sender.
+            // Placeholders: `apply` sets both from the sender, and `create_with` the time.
             created_by: me,
             last_changed_by: me,
+            created: 0,
         };
         EventRecord::create_with(ctx, settings, event, vec![requester]);
         request.send(RequestMessage::Answer { accepted: true });

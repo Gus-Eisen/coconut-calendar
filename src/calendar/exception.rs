@@ -75,7 +75,8 @@ impl Override {
     }
 
     /// Trims the text fields as the series setters do. `None` if nothing is left to change, or
-    /// a field can't be stored (a blank title, an invalid timing, or responses before step 6).
+    /// a field can't be stored (a blank title, an invalid timing, or responses, which go through
+    /// `RespondOccurrence` instead).
     pub fn normalised(self) -> Option<Override> {
         let text = |field: Option<Option<String>>| {
             field.map(|value| value.as_deref().and_then(Event::optional))

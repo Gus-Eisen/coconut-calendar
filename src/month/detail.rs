@@ -12,6 +12,7 @@ use crate::{
 
 use super::{DayScreen, PeopleScreen};
 use super::attendees::AttendeesScreen;
+use super::proposal::ProposalScreen;
 use super::schedule::{ChangeRepeat, ChangeTime};
 
 /// What an edit applies to: the whole series, or one occurrence by its original date.
@@ -62,9 +63,11 @@ impl EventScreen {
                 let me = ctx.air.me();
                 let edit = header_edit.clone();
                 let actions = Self::actions(ctx, theme, &record, &settings, date, &series, edit);
-                // An invitee sees who invited them (the Owner) and their own answer.
+                // An invitee sees who invited them (the Owner) and their own answer: for this
+                // occurrence if they gave one, else for the whole event.
                 let invitation = series.invitation(me);
-                let invited = invitation.map(|response| {
+                let answer = invitation.and_then(|_| series.response_for(me, Some(date)));
+                let invited = answer.map(|response| {
                     let from = series.owner()
                         .map(|owner| PeopleScreen::person(ctx, &settings, owner).1)
                         .unwrap_or_default();
@@ -84,19 +87,27 @@ impl EventScreen {
                 let changed_line = changed.then(|| {
                     Display::instructions("This occurrence was changed.")
                 });
-                let invited_line = (invitation == Some(Response::Pending))
+                let invited_line = (answer == Some(Response::Pending))
                     .then(|| Display::instructions("You're invited."));
-                // Answers cover the whole series until per-occurrence answers (step 6e).
-                let series_line = (invitation.is_some() && series.recurrence().is_some())
-                    .then(|| Display::instructions("Applies to every occurrence."));
+                // On a repeating event, whether the answer shown is for this occurrence alone.
+                let single = series.occurrence_responses().get(&date)
+                    .is_some_and(|answers| answers.contains_key(&me));
+                let series_line = match (series.recurrence(), answer) {
+                    (Some(_), Some(_)) if single => Some("This answer is for this occurrence only."),
+                    (Some(_), Some(answer)) if answer != Response::Pending => {
+                        Some("This answer is for every occurrence.")
+                    }
+                    _ => None,
+                }.map(Display::instructions);
+                let proposals = ProposalScreen::list(ctx, theme, &record, &settings, &series, date);
                 let header = Box::new(move |_ctx: &mut Context, _theme: &Theme| {
                     header_edit.clone()
                 }) as Box<dyn FlowBuilder>;
                 let editable = series.allows(me, &Self::details());
                 PageType::display(
                     event.title(),
-                    [changed_line, invited_line, Some(table), series_line].into_iter().flatten()
-                        .collect(),
+                    [changed_line, invited_line, Some(table), series_line, proposals].into_iter()
+                        .flatten().collect(),
                     editable.then_some((Icons::Edit, header)),
                     Bumper::None,
                     Offset::Start,
@@ -217,8 +228,11 @@ impl EventScreen {
     /// it sends, as `EventRecord::apply` checks. `edit` is the Edit details flow, shared with
     /// the header icon; Restore shows only when this occurrence was changed. Attendees always
     /// shows: everyone on an event can read its list. An invitee (`Event::invitation`) gets
-    /// Accept, Tentative and Decline, which answer for the whole event and stay on this page;
-    /// picking their current answer sends nothing.
+    /// Accept, Tentative and Decline, which stay on this page. On a repeating event they first
+    /// ask Which Events?: This occurrence answers for it alone (`RespondOccurrence`), Whole
+    /// series for the whole event. Picking the answer already given there sends nothing.
+    /// Propose new time shows for anyone who may propose, with Which Events? first on a
+    /// repeating event.
     fn actions(
         ctx: &Context, theme: &Theme, record: &Instance<EventRecord>, settings: &Instance<Settings>,
         date: NaiveDate, series: &Event, edit: Flow,
@@ -233,6 +247,15 @@ impl EventScreen {
         };
         let time =
             Self::scoped(theme, series, date, time(Scope::Occurrence(date)), time(Scope::Series));
+        let propose = |scope: Scope| {
+            let (record, series) = (record.clone(), series.clone());
+            Self::open(move |theme: &Theme| {
+                ChangeTime::proposal(theme, record.clone(), &series, scope, width)
+            })
+        };
+        let propose = Self::scoped(
+            theme, series, date, propose(Scope::Occurrence(date)), propose(Scope::Series),
+        );
         let repeat = Flow::from_form(ChangeRepeat::form(theme, record.clone(), series, width));
         let category = Flow::from_form(Self::category(theme, record.clone(), series));
         let privacy = Self::privacy(theme, record.clone(), series);
@@ -242,13 +265,19 @@ impl EventScreen {
         });
         let restorable = series.changes(date).is_some_and(|changes| can(&changes.actions()));
         let invitation = series.invitation(me);
+        let single = series.occurrence_responses().get(&date)
+            .and_then(|answers| answers.get(&me)).copied();
         let respond = |response: Response| {
-            let mut responding = record.clone();
-            Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
-                if invitation != Some(response) {
-                    responding.send(EventMessage::Respond { response });
+            let (mut this, mut whole) = (record.clone(), record.clone());
+            let this = move |_ctx: &mut Context, _theme: &Theme| {
+                if single != Some(response) {
+                    this.send(EventMessage::RespondOccurrence { date, response });
                 }
-            })
+            };
+            let whole = move |_ctx: &mut Context, _theme: &Theme| {
+                if invitation != Some(response) { whole.send(EventMessage::Respond { response }); }
+            };
+            Self::scoped(theme, series, date, this, whole)
         };
         let invited = invitation.is_some();
         [
@@ -257,6 +286,7 @@ impl EventScreen {
             (invited, respond(Response::Declined), "Decline", Icons::Close),
             (can(&Self::details()), Action::flow(edit), "Edit details", Icons::Edit),
             (can(&[crate::Action::Time]), time, "Change time", Icons::Edit),
+            (can(&[crate::Action::ProposeTime]), propose, "Propose new time", Icons::Edit),
             (can(&[crate::Action::Recurrence]), Action::flow(repeat), "Change repeat", Icons::Edit),
             (
                 can(&[crate::Action::Category]), Action::flow(category), "Change category",
