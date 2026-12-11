@@ -70,7 +70,7 @@ impl NewEvent {
     }
 
     /// One kind's form: Start Time and End Time, or Last Day for an all-day kind, after Date /
-    /// First Day; a repeating kind adds Repeats, Every, Until and Times. With `day`, there's no
+    /// First Day; a repeating kind adds Repeats and How Many Times?. With `day`, there's no
     /// Date / First Day step.
     fn form(theme: &Theme, settings: Instance<Settings>, kind: EventKind, day: Option<NaiveDate>, width: f32) -> Form {
         let review_theme = theme.clone();
@@ -122,7 +122,7 @@ impl NewEvent {
             ]),
         };
         if day.is_none() { timing.insert(0, FormTimes::date_step(date_title, times.clone())); }
-        if kind.repeating() { timing.extend(FormTimes::repeat_steps(times, false)); }
+        if kind.repeating() { timing.extend(FormTimes::repeat_steps(false)); }
 
         // chk cuts long titles short, so every new-event review has the same short title.
         let title = if kind.all_day() { "New All-Day Event" } else { "New Event" };

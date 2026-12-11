@@ -26,7 +26,7 @@ impl Role {
     /// The role list's subtitle.
     pub fn description(self) -> &'static str {
         match self {
-            Role::Availability => "Can propose new times. Sees when you're busy.",
+            Role::Availability => "Can propose a new meeting in a free slot. Sees when you're busy.",
             Role::Viewer => "Sees event details. Can't make changes.",
             Role::Editor => "Can create and change events. Doesn't see private events.",
             Role::Owner => "Full control; sees private events.",
@@ -36,9 +36,9 @@ impl Role {
     /// The person page's "Can" row.
     pub fn abilities(self) -> &'static str {
         match self {
-            Role::Availability => "Propose new times",
+            Role::Availability => "Propose meetings",
             Role::Viewer => "Nothing; view only",
-            Role::Editor => "Create and change events",
+            Role::Editor => "Add and edit events",
             Role::Owner => "Everything",
         }
     }

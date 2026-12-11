@@ -154,7 +154,7 @@ impl Event {
     }
 
     /// Reads any new-event form. They differ only in their timing steps and, for the repeating
-    /// forms, the four repeat steps after them; all end with Location, Info and Link. Timed
+    /// forms, the two repeat steps after them; all end with Location, Info and Link. Timed
     /// events use the device's time zone. With `day` (the Day view's Create Event), the form
     /// skipped Date / First Day and the event starts on `day`. `None` if the timing steps fail
     /// their checks (see `Timing::from_states`).
@@ -166,7 +166,7 @@ impl Event {
             unreachable!()
         };
         let (timing, repeat) = match steps {
-            [timing @ .., State::Enumerator(_), _, _, _] => steps.split_at(timing.len()),
+            [timing @ .., State::Enumerator(_), _] => steps.split_at(timing.len()),
             timing => (timing, &[][..]),
         };
         let timing = match day {
@@ -182,7 +182,7 @@ impl Event {
             attendees: vec![],
             // The Link step checked it, so it's never `Err` here.
             link: Self::web_link(link).ok().flatten(),
-            recurrence: (!repeat.is_empty()).then(|| Recurrence::from_states(repeat, start, start))
+            recurrence: (!repeat.is_empty()).then(|| Recurrence::from_states(repeat, start))
                 .flatten(),
             category: Category::options()[*category],
             time_proposals: vec![],
@@ -220,13 +220,16 @@ impl Event {
     }
 
     /// Whose shared calendar `name` holds this event through: the first Owner's, when every
-    /// entry for `name` came from that Owner's defaults. `None` for their own events, events
-    /// they were invited to, and events they're not on: those are in their own calendar.
+    /// entry for `name` came from that Owner's defaults and none is an Owner. `None` for events
+    /// they own, events they were invited to, and events they're not on: those are in their
+    /// own calendar.
     pub fn layer(&self, name: Name) -> Option<Name> {
         let mut entries =
             self.attendees.iter().filter(|attendee| attendee.name == name).peekable();
         entries.peek()?;
-        if !entries.all(|attendee| attendee.calendar) { return None; }
+        if !entries.all(|attendee| attendee.calendar && attendee.role != Role::Owner) {
+            return None;
+        }
         self.owner()
     }
 
@@ -278,7 +281,7 @@ impl Event {
         // A moved occurrence can end after the last one, so each is checked too.
         let mut moved = recurrence.exceptions().values().filter_map(|exception| match exception {
             Exception::Changed(changes) => changes.timing(),
-            Exception::Cancelled => None,
+            Exception::Cancelled | Exception::Detached { .. } => None,
         });
         self.timing.moved_to(last).is_some_and(|timing| ended(&timing)) && moved.all(ended)
     }
@@ -373,20 +376,20 @@ impl Event {
         self.recurrence.as_ref()?.exceptions().get(&date)
     }
 
-    /// The occurrence's own changes, if it was changed (not cancelled).
+    /// The occurrence's own changes, if it was changed (not cancelled or detached).
     pub fn changes(&self, date: NaiveDate) -> Option<&Override> {
         match self.exception(date)? {
             Exception::Changed(changes) => Some(changes),
-            Exception::Cancelled => None,
+            Exception::Cancelled | Exception::Detached { .. } => None,
         }
     }
 
     /// The occurrence's effective timing: its own if it was moved, else the series' moved to
-    /// `date`. `None` if there's no such occurrence or it was cancelled.
+    /// `date`. `None` if there's no such occurrence or it was cancelled or detached.
     pub fn occurrence(&self, date: NaiveDate) -> Option<Timing> {
         let series = self.series_timing(date)?;
         match self.exception(date) {
-            Some(Exception::Cancelled) => None,
+            Some(Exception::Cancelled | Exception::Detached { .. }) => None,
             Some(Exception::Changed(changes)) => Some(changes.timing().copied().unwrap_or(series)),
             None => Some(series),
         }
@@ -464,9 +467,9 @@ impl Event {
             };
         };
         let last = recurrence.last(start);
-        // Original dates whose occurrence isn't at its series time: cancelled, or moved.
+        // Original dates whose occurrence isn't at its series time: cancelled, detached, or moved.
         let away = |day: &NaiveDate| match recurrence.exceptions().get(day) {
-            Some(Exception::Cancelled) => true,
+            Some(Exception::Cancelled | Exception::Detached { .. }) => true,
             Some(Exception::Changed(changes)) => changes.timing().is_some(),
             None => false,
         };
@@ -474,7 +477,7 @@ impl Event {
         let moved = recurrence.exceptions().iter()
             .filter_map(|(day, exception)| match exception {
                 Exception::Changed(changes) => changes.timing().map(|timing| (*day, *timing)),
-                Exception::Cancelled => None,
+                Exception::Cancelled | Exception::Detached { .. } => None,
             })
             .filter(|(day, timing)| {
                 recurrence.occurs_on(*day, start, last) && timing.covers(date, zone)

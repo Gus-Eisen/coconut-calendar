@@ -3,12 +3,16 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
 
-use super::{Action, Event, Response, Timing};
+use super::{Action, Event, EventId, Response, Timing};
 
+/// Postcard encodes variants by position: only append new variants, never insert or reorder.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Exception {
     Cancelled,
     Changed(Override),
+    /// The occurrence moved to its own event, `by`, to invite someone to it alone. Everywhere
+    /// but its page's message it counts as cancelled.
+    Detached { by: EventId },
 }
 
 /// What's different about one occurrence. `None` means "same as the series".

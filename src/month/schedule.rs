@@ -141,23 +141,20 @@ impl ChangeTime {
     }
 }
 
-/// Change repeat: Repeats (with "Doesn't repeat" last), Every, Until and Times, then a Current
-/// / New review. Until is read from the later of the series' start and today, so it can't land
-/// in the past for a series that started earlier.
+/// Change repeat: Repeats (with "Doesn't repeat" last) and How Many Times?, then a Current / New
+/// review. A new rule always repeats every time with no until date, so it replaces an interval
+/// above 1 or an old until date.
 pub struct ChangeRepeat;
 impl ChangeRepeat {
     pub fn form(theme: &Theme, mut record: Instance<EventRecord>, event: &Event, width: f32) -> Form {
         // Compared without exceptions, as the form's rule never has any.
         let current = event.recurrence().map(Recurrence::rule);
         let start = event.timing().start_date();
-        let earliest = start.max(Timing::today());
-        let times = FormTimes { date: Some(earliest), ..FormTimes::default() };
-        let times = Rc::new(RefCell::new(times));
 
         let (review_current, series) = (current.clone(), event.clone());
         let review_theme = theme.clone();
         let review = move |states: &Vec<State>| {
-            let new = Recurrence::from_states(states, start, earliest);
+            let new = Recurrence::from_states(states, start);
             let dropped = match new == review_current {
                 true => 0,
                 false => series.dropped(series.timing(), new.as_ref()),
@@ -168,11 +165,11 @@ impl ChangeRepeat {
             ].into_iter().chain(Self::warning(dropped)).collect()
         };
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
-            let new = Recurrence::from_states(states, start, earliest);
+            let new = Recurrence::from_states(states, start);
             if new != current { record.send(EventMessage::SetRecurrence { recurrence: new }); }
             EventScreen::back()
         }) as Box<dyn FormSubmit>;
-        let steps = FormTimes::repeat_steps(times, true);
+        let steps = FormTimes::repeat_steps(true);
         Form::flow(theme, steps, Some(Review::new("Change Repeat Review", review)), None, submit)
     }
 
@@ -220,14 +217,13 @@ pub struct FormTimes {
     date: Option<NaiveDate>,
     start: Option<NaiveTime>,
     end_date: Option<NaiveDate>,
-    until: Option<NaiveDate>,
     /// The latest Date allowed: a repeating event's Until, in Change time.
     latest: Option<NaiveDate>,
 }
 
 impl FormTimes {
     /// No answers yet, except the start date when it's already known: the Day view's Create
-    /// Event skips Date / First Day, and Last Day, Until and End Time read the start from here.
+    /// Event skips Date / First Day, and Last Day and End Time read the start from here.
     pub fn starting(date: Option<NaiveDate>) -> FormTimes {
         FormTimes { date, ..FormTimes::default() }
     }
@@ -249,56 +245,30 @@ impl FormTimes {
         })
     }
 
-    /// Repeats, Every, Until and Times. Until is read from `date`: the start, or Change repeat's
-    /// earliest date. Blank is allowed on the last three; chk's keypads can't show a custom hint,
-    /// so what blank means only shows on the review.
-    pub fn repeat_steps(times: Rc<RefCell<FormTimes>>, never: bool) -> Vec<FormItem> {
+    /// Repeats and How Many Times?. Blank is allowed on the count. Its validator's valid result
+    /// carries the hint chk shows under the keypad in place of its fixed "Enter number".
+    pub fn repeat_steps(never: bool) -> Vec<FormItem> {
         let options = Repeat::options().into_iter()
             .filter(|repeat| never || *repeat != Repeat::Never)
             .map(Repeat::label)
             .collect();
-        let until_times = times.clone();
         vec![
             FormItem::enumerator("Repeats", options),
-            FormItem::number("Every", NumberVariant::Number, |_ctx: &mut Context, input: String| {
-                Self::count_validity(&input, 99)
-            }),
             FormItem::number(
-                "Until",
-                NumberVariant::Date,
-                move |_ctx: &mut Context, input: String| {
-                    let mut times = until_times.borrow_mut();
-                    times.until = times.date.and_then(|start| Event::date_from(&input, start));
-                    match times.until {
-                        _ if input.is_empty() => FormValidState::Valid,
-                        Some(_) => FormValidState::Valid,
-                        None => FormValidState::InvalidWithData("Not a valid date.".into()),
-                    }
-                },
-            ),
-            FormItem::number(
-                "Times",
+                "How Many Times?",
                 NumberVariant::Number,
-                move |_ctx: &mut Context, input: String| {
-                    let set = input.parse::<u16>().is_ok_and(|count| count > 0);
-                    if set && times.borrow().until.is_some() {
-                        return FormValidState::InvalidWithData(
-                            "Use Until or Times, not both.".into(),
-                        );
+                // Blank or 0 (chk's number keypad shows "0" until something is typed), or 1 to 999.
+                |_ctx: &mut Context, input: String| {
+                    let count = input.parse::<u16>().ok();
+                    match input.is_empty() || count.is_some_and(|count| count <= 999) {
+                        true => FormValidState::ValidWithData(
+                            "How many times should this repeat? Leave at 0 for no end.".into(),
+                        ),
+                        false => FormValidState::InvalidWithData("Must be 1 to 999.".into()),
                     }
-                    Self::count_validity(&input, 999)
                 },
             ),
         ]
-    }
-
-    /// Blank (chk's number keypad shows "0" until something is typed), or 1 to `max`.
-    fn count_validity(input: &str, max: u16) -> FormValidState {
-        match input.parse::<u16>() {
-            _ if input.is_empty() => FormValidState::Valid,
-            Ok(count) if count <= max => FormValidState::Valid,
-            _ => FormValidState::InvalidWithData(format!("Must be 1 to {max}.")),
-        }
     }
 
     pub fn start_step(title: &str, times: Rc<RefCell<FormTimes>>) -> FormItem {

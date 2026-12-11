@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
 
-use super::{Event, Exception, Timing};
+use super::{Exception, Timing};
 
 /// Matching dates are counted from the start: every `interval` days, weeks (from the start's
 /// Monday), months or years.
@@ -20,21 +20,14 @@ pub struct Recurrence {
 }
 
 impl Recurrence {
-    /// Reads the Repeats, Every, Until and Times steps; `None` for "Doesn't repeat". Until is
-    /// the first such date on or after `earliest`. Blank or 0 (chk's number keypad starts at
-    /// "0") means every 1, and no limit on Times. The validators have checked every input.
-    pub fn from_states(states: &[State], start: NaiveDate, earliest: NaiveDate) -> Option<Recurrence> {
-        let [
-            State::Enumerator(repeat), State::Number(every), State::Number(until),
-            State::Number(times),
-        ] = states else {
-            unreachable!()
-        };
+    /// Reads the Repeats and How Many Times? steps; `None` for "Doesn't repeat". The form
+    /// always makes an interval of 1 and no until date. Blank or 0 (chk's number keypad starts
+    /// at "0") means no end. The validators have checked every input.
+    pub fn from_states(states: &[State], start: NaiveDate) -> Option<Recurrence> {
+        let [State::Enumerator(repeat), State::Number(times)] = states else { unreachable!() };
         let frequency = Repeat::options()[*repeat].frequency(start)?;
-        let number = |input: &str| input.parse::<u16>().ok().filter(|number| *number > 0);
-        let until = Event::date_from(until, earliest);
-        let (interval, count) = (number(every).unwrap_or(1), number(times));
-        Some(Recurrence { frequency, interval, until, count, exceptions: BTreeMap::new() })
+        let count = times.parse::<u16>().ok().filter(|count| *count > 0);
+        Some(Recurrence { frequency, interval: 1, until: None, count, exceptions: BTreeMap::new() })
     }
 
     pub fn until(&self) -> Option<NaiveDate> { self.until }

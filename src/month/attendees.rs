@@ -4,6 +4,7 @@ use chk::{
     FormComplete, FormItem, FormSubmit, Icons, ListItem, Offset, Page, PageType, State, Success,
     Theme, Watch,
 };
+use chrono::NaiveDate;
 use ramp::prism::air::{Instance, Name};
 
 use crate::{Event, EventMessage, EventRecord, Response, Role, Settings};
@@ -18,8 +19,10 @@ impl AttendeesScreen {
     /// The Owner comes first, marked "Owner"; everyone else follows with their answer as the
     /// subtitle: Accepted, Tentative, Pending ("Shared calendar" for someone from the Owner's
     /// People-tab defaults), then Declined, each by username. chk pops the page a second bumper
-    /// button opens, so removing is a tap on the person's row instead of a bumper button.
-    pub fn flow(record: Instance<EventRecord>, settings: &Instance<Settings>) -> Flow {
+    /// button opens, so removing is a tap on the person's row instead of a bumper button. No
+    /// one can tap their own row. `date` is the event page's occurrence, which Invite people
+    /// can invite someone to alone.
+    pub fn flow(record: Instance<EventRecord>, settings: &Instance<Settings>, date: NaiveDate) -> Flow {
         let settings = settings.clone();
         Flow::new(vec![Page::watching(
             (Watch::contract(record), Watch::list::<Profile>()),
@@ -48,13 +51,14 @@ impl AttendeesScreen {
                     };
                     (rank, username.clone())
                 });
-                let manage = event.allows(ctx.air.me(), &[crate::Action::Attendee]);
+                let me = ctx.air.me();
+                let manage = event.allows(me, &[crate::Action::Attendee]);
                 let rows = people.into_iter().map(|(attendee, avatar, username)| {
                     let (subtitle, confirm) = match attendee.role() {
                         Role::Owner => ("Owner", None),
                         _ => {
                             let name = attendee.name();
-                            let confirm = manage.then(|| {
+                            let confirm = (manage && name != me).then(|| {
                                 Self::confirm(record.clone(), name, avatar.clone(), &username)
                             });
                             // People-tab defaults get the calendar, not an invite to answer.
@@ -73,12 +77,32 @@ impl AttendeesScreen {
                     items.push(Display::instructions("Private events can't be shared."));
                 }
                 if manage { items.push(Display::instructions("Tap someone to remove them.")); }
-                let bumper = match manage && !event.private() {
-                    true => {
-                        let invite = Self::invite(ctx, theme, record.clone(), &event, &settings);
+                // On a repeating event, someone who may detach the occurrence on `date` first
+                // picks it or the whole series.
+                let detachable = event.recurrence().is_some()
+                    && event.allows(me, &[crate::Action::Delete, crate::Action::Attendee])
+                    && event.occurrence(date).is_some();
+                // Opens the invite form after the scope step has closed, as the event page does.
+                let open = |occurrence: Option<NaiveDate>| {
+                    let (record, settings) = (record.clone(), settings.clone());
+                    let event = event.clone();
+                    move |ctx: &mut Context, theme: &Theme| {
+                        let invite =
+                            Self::invite(ctx, theme, record.clone(), &event, &settings, occurrence);
+                        Flow::from_form(invite).build(ctx, theme)(ctx, theme)
+                    }
+                };
+                let bumper = match (manage && !event.private(), detachable) {
+                    (true, true) => {
+                        let scope = EventScreen::scope(theme, date, open(Some(date)), open(None));
+                        Bumper::custom("Invite people", Action::flow(scope))
+                    }
+                    (true, false) => {
+                        let invite =
+                            Self::invite(ctx, theme, record.clone(), &event, &settings, None);
                         Bumper::custom("Invite people", Action::flow(Flow::from_form(invite)))
                     }
-                    false => Bumper::None,
+                    (false, _) => Bumper::None,
                 };
                 PageType::display("Attendees", items, None, bumper, Offset::Start)
             },
@@ -87,10 +111,11 @@ impl AttendeesScreen {
 
     /// Invite people: pick people this device knows (or a new contact). Each joins as a Viewer:
     /// the event is shared with them, then added to its role list. People already on it, and
-    /// this user, aren't offered, and are skipped on submit.
+    /// this user, aren't offered, and are skipped on submit. With `occurrence`, they're invited
+    /// to that occurrence alone instead (see `EventRecord::detach_occurrence`).
     fn invite(
         ctx: &mut Context, theme: &Theme, mut record: Instance<EventRecord>, event: &Event,
-        settings: &Instance<Settings>,
+        settings: &Instance<Settings>, occurrence: Option<NaiveDate>,
     ) -> Form {
         let me = ctx.air.me();
         let attending = event.attendees().iter().map(|attendee| attendee.name())
@@ -117,6 +142,10 @@ impl AttendeesScreen {
 
         let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
             let [State::Search(names)] = states.as_slice() else { return FormComplete::None };
+            if let Some(date) = occurrence {
+                EventRecord::detach_occurrence(ctx, &mut record, date, names);
+                return FormComplete::None;
+            }
             let me = ctx.air.me();
             for name in names.iter().copied().filter(|name| *name != me) {
                 let shareable = record.pending().event().is_some_and(|event| {

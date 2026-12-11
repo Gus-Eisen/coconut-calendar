@@ -163,7 +163,7 @@ impl PeopleScreen {
                 let (avatar, username) = Self::person(ctx, &settings, owner);
                 let shown = settings.pending().calendar_shown(owner);
                 let width = ctx.window.area().size.0;
-                let rows = [("Your role", role.label()), ("Events", Self::shown(shown))]
+                let rows = [("Role on their events", role.label()), ("Events", Self::shown(shown))]
                     .map(|(label, value)| {
                         TableItem::new(label, &DayScreen::fit_label(theme, width, value, true))
                     })
@@ -181,7 +181,10 @@ impl PeopleScreen {
                     Display::avatar(avatar, AvatarPurpose::None),
                     Display::table("Calendar", rows, Some(toggle)),
                     Self::air_name(owner),
-                    Display::instructions("Turn it on to see their events in your calendar."),
+                    Display::instructions(
+                        "Turn it on to see their events in your calendar. \
+                         Your role comes from the events they've shared with you.",
+                    ),
                 ];
                 PageType::display(&username, items, None, Bumper::None, Offset::Start)
             },

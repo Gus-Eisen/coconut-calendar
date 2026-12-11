@@ -40,8 +40,14 @@ impl EventScreen {
                 // A re-key moved the event to an instance this page doesn't follow.
                 if replaced { return Self::gone("This event was cancelled."); }
                 let Some(series) = series else { return Self::gone("This event was deleted.") };
-                if series.exception(date) == Some(&Exception::Cancelled) {
-                    return Self::gone("This occurrence was cancelled.");
+                match series.exception(date) {
+                    Some(Exception::Cancelled) => {
+                        return Self::gone("This occurrence was cancelled.");
+                    }
+                    Some(Exception::Detached { .. }) => {
+                        return Self::gone("This occurrence moved to its own event.");
+                    }
+                    _ => {}
                 }
                 let start = series.timing().start_date();
                 let date = match series.series_timing(date) {
@@ -140,11 +146,12 @@ impl EventScreen {
 
     /// Sends the occurrence's changes with `edit` applied, starting from its current ones.
     /// `edit` also gets the series, whose values mean "same as the series". If nothing is left
-    /// that differs, it restores the occurrence instead. A cancelled occurrence is left alone.
+    /// that differs, it restores the occurrence instead. A cancelled or detached occurrence is
+    /// left alone.
     pub fn change(record: &mut Instance<EventRecord>, date: NaiveDate, edit: impl FnOnce(&mut Override, &Event)) {
         let Some(series) = record.pending().event().cloned() else { return };
         let current = match series.exception(date) {
-            Some(Exception::Cancelled) => return,
+            Some(Exception::Cancelled | Exception::Detached { .. }) => return,
             Some(Exception::Changed(changes)) => Some(changes.clone()),
             None => None,
         };
@@ -155,6 +162,28 @@ impl EventScreen {
         } else if !changes.is_empty() && current.as_ref() != Some(&changes) {
             record.send(EventMessage::ChangeOccurrence { date, changes });
         }
+    }
+
+    /// The "Which Events?" step: it runs `this` (This occurrence) or `whole` (Whole series) once
+    /// it closes. chk always selects the first option, so This occurrence is first. Attendees'
+    /// Invite people uses it too.
+    pub fn scope(
+        theme: &Theme, date: NaiveDate,
+        this: impl FnMut(&mut Context, &Theme) + Clone + 'static,
+        whole: impl FnMut(&mut Context, &Theme) + Clone + 'static,
+    ) -> Flow {
+        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
+            let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
+            match index {
+                0 => FormComplete::Return(Box::new(this.clone())),
+                _ => FormComplete::Return(Box::new(whole.clone())),
+            }
+        }) as Box<dyn FormSubmit>;
+        let only = format!("Only {}", date.format("%a %-d %b"));
+        let options =
+            vec![("This occurrence", only.as_str()), ("Whole series", "Every occurrence")];
+        let scope = FormItem::enumerator("Which Events?", options);
+        Flow::from_form(Form::flow(theme, vec![scope], None, None, submit))
     }
 
     /// The detail table for `event`, the occurrence on `date`: Time (and Series time when this
@@ -236,8 +265,8 @@ impl EventScreen {
             (can(&[crate::Action::Privacy]), Action::flow(privacy), "Change privacy", Icons::Edit),
             (restorable, restore, "Restore", Icons::Back),
             (
-                true, Action::flow(AttendeesScreen::flow(record.clone(), settings)), "Attendees",
-                Icons::Group,
+                true, Action::flow(AttendeesScreen::flow(record.clone(), settings, date)),
+                "Attendees", Icons::Group,
             ),
             (
                 can(&[crate::Action::Delete]), Self::delete(theme, record, date, series), "Delete",
@@ -280,27 +309,6 @@ impl EventScreen {
             Some(_) => Action::flow(Self::scope(theme, date, this, whole)),
             None => Action::custom(whole),
         }
-    }
-
-    /// The "Which Events?" step: it runs `this` (This occurrence) or `whole` (Whole series) once
-    /// it closes. chk always selects the first option, so This occurrence is first.
-    fn scope(
-        theme: &Theme, date: NaiveDate,
-        this: impl FnMut(&mut Context, &Theme) + Clone + 'static,
-        whole: impl FnMut(&mut Context, &Theme) + Clone + 'static,
-    ) -> Flow {
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
-            let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
-            match index {
-                0 => FormComplete::Return(Box::new(this.clone())),
-                _ => FormComplete::Return(Box::new(whole.clone())),
-            }
-        }) as Box<dyn FormSubmit>;
-        let only = format!("Only {}", date.format("%a %-d %b"));
-        let options =
-            vec![("This occurrence", only.as_str()), ("Whole series", "Every occurrence")];
-        let scope = FormItem::enumerator("Which Events?", options);
-        Flow::from_form(Form::flow(theme, vec![scope], None, None, submit))
     }
 
     /// Edit details, as a flow because the header's edit icon opens it too: the scope step
