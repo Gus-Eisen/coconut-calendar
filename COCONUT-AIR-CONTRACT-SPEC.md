@@ -30,7 +30,7 @@ Screen numbers such as "see 21b" refer to `design/v1/screens/21b-*.png`.
 
 ## 1. Air Objects and Fields
 
-`Event` is a public struct with thirteen private fields:
+`Event` is a public struct with fifteen private fields:
 
 | Field              | Type             | Meaning                                                  | Example                       |
 |--------------------|------------------|----------------------------------------------------------|-------------------------------|
@@ -43,13 +43,17 @@ Screen numbers such as "see 21b" refer to `design/v1/screens/21b-*.png`.
 | `recurrence`       | `Option<Recurrence>` | How the event repeats, until when, and which occurrences were cancelled or changed. `None` if it happens once. | `Some(Recurrence { frequency: Frequency::Weekly { days: vec![Weekday::Mon] }, interval: 1, until: Some(2027-06-30), count: None, exceptions: {} })` |
 | `category`         | `Category`       | Whether it's a work or personal event. Shown as a text label (see `Category`). | `Category::Work` |
 | `time_proposals`   | `Vec<TimeProposal>` | New times that users have proposed and that are still waiting for everyone to agree. Empty if there are none. | `vec![TimeProposal { proposer: charlie, timing: Timing::Timed { .. }, approvals: {bob} }]` |
+| `occurrence_responses` | `BTreeMap<NaiveDate, BTreeMap<Name, Response>>` | Answers to single occurrences of a repeating event, by original date, then attendee (step 6e). Someone with no answer for an occurrence has their whole-event `response`. Empty on a new event. | `{ 2026-12-02: { charlie: Response::Declined } }` |
 | `private`          | `bool`           | `true` if the event is private: hidden from people who only get it through the Owner's calendar (see section 3, Visibility). Starts `false`. | `false` |
 | `deleted`          | `bool`           | `true` once the whole event has been deleted, including every occurrence if it repeats. Starts `false`. | `false` |
 | `created_by`       | `Name`           | Who created the event. `apply` sets this from `metadata.signer` on `CreateEvent`. | the creator's `Name` |
 | `last_changed_by`  | `Name`           | Who last actually changed the event. Set to the creator on `CreateEvent`; later messages update it only when the event changes. | the last editor's `Name` |
+| `created`          | `i64`            | When the event was made, in UTC Unix seconds by the creating device's clock (step 6e). `create` and `create_with` set it; a re-key keeps it. A detached occurrence and a series made by "This and following events" get the time they were made. Sorts each owner's Shared with me events, so the role shown is the one on their newest created event. | `1797004800` |
 
 One optional link replaces the video link and the attachments (Gus, 2026-11-20).
-Attribution fields were added in step 5 (Gus, 2026-11-24).
+Attribution fields were added in step 5 (Gus, 2026-11-24). `occurrence_responses`
+and `created` were added in step 6e (committed `776f32e`, 2026-12-11), which
+bumped the event contract to `CoconutEventV7`.
 
 ### Supporting types
 
@@ -167,9 +171,35 @@ The time only changes if every counterparty agrees:
 - If any counterparty declines, the proposal is removed and the time stays the
   same.
 - When an attendee declines the event, check every open proposal: if all
-  remaining counterparties have agreed, the time changes.
+  remaining counterparties have agreed, the time changes. As built in 6e,
+  that check (`settle`) runs after `ProposeTime`, after agreeing to a
+  proposal, after every `Respond` and `RespondOccurrence` (a `Pending` or
+  `Tentative` answer also takes away a counterparty), and at `init`. It
+  doesn't run after `RemoveAttendee` or `SetAttendeeRole`, which can also
+  leave a proposal fully agreed; it then waits for the next answer.
 - If someone with the `Time` action changes the time directly, every open
   proposal on the event is cancelled.
+- The Owners answer as one. If the proposer is an Owner, the Owner side has
+  already agreed, because proposing counts as agreeing. Otherwise the first
+  Owner to agree settles it for all Owners, and a second Owner's Agree or
+  Decline is ignored.
+- If no one else has a say, the proposal goes through at once. Only an Owner's
+  proposal can have no counterparties, and an Owner can change the time
+  directly anyway; otherwise it would stay open with no one able to answer it.
+- `ProposeTime` is ignored if the proposed time equals the current time (the
+  occurrence's own time, or the series' time), or if a whole-series proposal
+  would move the start past `until`. A whole-series proposal that no longer
+  fits when it goes through is dropped.
+- A whole-event proposal goes through as `SetTiming` does: the rule moves with
+  the start, exceptions are pruned, and every other proposal is cancelled. An
+  occurrence proposal becomes a `Changed` exception with that occurrence's
+  `timing`, keeping its other changes; a time equal to the series' is stored
+  as "same as the series". Every other proposal for that date is removed. The
+  occurrence's answers are kept: everyone who had a say agreed.
+- A detached occurrence carries its open proposals to the standalone event as
+  whole-event proposals, with their approvals. `init` keeps proposals on a new
+  event (with valid timing, from a proposer who may still propose), so a re-key
+  keeps them too; a removed person's proposals go.
 
 **Who may propose (decided 2026-12-10, step 6e).** Anyone with the
 `ProposeTime` action: Owner, Editor and Viewer, so every one-off invitee (always
@@ -352,8 +382,7 @@ pub struct Override {
 
 - **Fields that can't differ per occurrence:** `attendees`, `category`,
   `private` and `recurrence`. Attendees can answer differently for one
-  occurrence (step 6e, see "Per-occurrence answers" below); until then an
-  answer covers the whole event.
+  occurrence (step 6e, see "Per-occurrence answers" below).
   Category and privacy stay series-only because privacy decides who can see
   an event (step 7), and a per-occurrence privacy would make one event half
   visible. So Change category and Change privacy have no Which Events? step.
@@ -396,12 +425,12 @@ pub struct Override {
     changes to the series (for example a rename). Google behaves the same way.
     Detaching needs `Delete` and `Attendee` on the series, so only an Owner or
     Editor can do it.
-  - Left for 6e: an open time proposal for that occurrence is meant to move
-    to the standalone event as a whole-event proposal (`occurrence: None`),
-    with its approvals kept, and the attendees' per-occurrence answers are
-    meant to become its whole-event answers. Nothing creates proposals or
-    per-occurrence answers before 6e, and `init` clears `time_proposals` on
-    every new event, so neither is moved yet.
+  - Built in 6e: the attendees' answers for that occurrence
+    (`occurrence_responses[date]`) become their answers to the new event, and
+    its open time proposals become whole-event proposals (`occurrence: None`)
+    with their approvals kept. The series drops both when `DetachOccurrence`
+    is applied (it prunes answers and proposals for dates that are no longer
+    live occurrences). The new event's `created` is the time it was detached.
 - **Cancelling is permanent.** A cancelled occurrence can't be restored or
   changed. `restore_occurrence` and `change_occurrence` do nothing on it.
 - **`Option<Option<String>>`** is needed for the optional fields because there
@@ -440,22 +469,39 @@ Exceptions are stored on the series, not as separate events. A change to one
 occurrence is then one message to one instance, and can never get out of step
 with the series.
 
-**Per-occurrence answers (step 6e, decided 2026-12-10, not built).** An
+**Per-occurrence answers (step 6e, decided 2026-12-10; built 2026-12-11,
+committed `776f32e`).** An
 attendee can answer one occurrence of a repeating event differently, for
 example declining just next Tuesday. Those answers live in a separate map on
 `Event`, `BTreeMap<NaiveDate, BTreeMap<Name, Response>>` (original date, then
 attendee), not in `Override`, so editing or restoring an occurrence can't wipe
 them. A new message, `RespondOccurrence { date, response }`, is appended to
 `EventMessage`. Like `Respond` it needs only a place on the role list, and it
-is ignored in the same cases as the other occurrence messages. An attendee with
-no answer for an occurrence uses their whole-event response. Adding the map
-changes `Event`, so it needs the one `CoconutEventV7` bump at the start of 6e
-(see "Versioning plan" in section 2). Dev data is all fake, so the reset is
-fine, and any other event layout change goes into the same bump. An
+is ignored unless the event still has that occurrence (the rule picks the date
+and it isn't cancelled or detached). An attendee with no answer for an
+occurrence uses their whole-event response (`Event::response_for`). Adding the
+map changed `Event`, so it went into the one `CoconutEventV7` bump at the start
+of 6e, together with `created` (see "Versioning plan" in section 2). A new
+event's `init` starts with an empty map; a re-key keeps it, pruned. An
 occurrence's answers, and any open time proposal for that occurrence, are
-dropped when the occurrence is cancelled, moved by `ChangeOccurrence` (one that
-sets `timing`), or pruned because `SetTiming` or `SetRecurrence` no longer picks
-its date.
+dropped when the occurrence is cancelled or detached, moved by
+`ChangeOccurrence`, or pruned because `SetTiming` or `SetRecurrence` no longer
+picks its date. As built:
+
+- `ChangeOccurrence` drops them only if the occurrence's time actually changed.
+  Edit details on an already-moved occurrence re-sends its time, and would
+  wrongly wipe the answers otherwise. `RestoreOccurrence` moves a moved
+  occurrence back but drops nothing.
+- `Respond` doesn't clear the sender's per-occurrence answers, so "Accept >
+  Whole series" leaves a declined Tuesday declined. Google resets per-instance
+  answers when you answer "All events"; whether Coconut should is open.
+- An invitee (`Event::invitation` is `Some`) doesn't see an occurrence in the
+  month and Day views if their answer for it, or else for the whole event, is
+  Declined. So an invitee who declined the whole series but accepted one
+  occurrence still sees that occurrence.
+- Busy: the Owner's occurrences they declined for that day count as
+  `Cancelled` in their `BusyBlock`. Known gap: an event declined as a whole
+  with one accepted occurrence still gets no block.
 
 **Which Events? (step 3b, decided 2026-11-17).** On a repeating event, Edit
 details (and the header edit icon), Change time and Delete first open a
@@ -464,6 +510,7 @@ one-step radio titled **Which Events?**:
 | Choice | Subtitle | What happens |
 | -------- | -------- | -------------- |
 | **This occurrence** | "Only Tue 1 Dec" (the tapped occurrence's date) | Adds or updates the exception for that occurrence (`change_occurrence`), or for Delete cancels it (`cancel_occurrence`). |
+| **This and following events** | "Tue 1 Dec and later" (the tapped occurrence's date) | Splits the series at that occurrence (the client flow `EventRecord::split_series`, cleanup pass, committed `a6e042c`): earlier occurrences stay as they are, and this one and every later one are changed or deleted. |
 | **Whole series** | "Every occurrence" | Changes the series itself, as for an event that doesn't repeat. For Delete, the whole event is deleted (`deleted` becomes `true`). |
 
 - This occurrence is first, so it's the default (chk always selects the first
@@ -473,7 +520,25 @@ one-step radio titled **Which Events?**:
   right away (Delete > Whole series) (UI: see 16).
 - Events that don't repeat skip the step. Change category, Change privacy and
   Change repeat always change the series, with no step.
-- "This and following events" (`split_series`) comes later; see section 6.
+- "This and following events" sits between the two (built in the cleanup
+  pass, committed `a6e042c`). It's offered on a repeating event for Edit
+  details (the button and the header icon), Change time and Delete, only when
+  this user may change the repeat (`Recurrence`) and the series can be split
+  at the tapped occurrence (`Event::split(date)` is `Some`). So it never shows
+  on the first occurrence, where it would do the same as Whole series, and
+  not on a monthly "Last <weekday>" occurrence dated the 22nd–28th, where the
+  new series' rule would be invalid. Propose new time, answering an invite and
+  Attendees' Invite people keep the two-option step.
+  - Edit details > This and following is filled with the series' values, not
+    the tapped occurrence's own changes; those stay as exceptions on the new
+    series.
+  - Change time > This and following starts from the series' time on that
+    date, can move the start anywhere from today up to Until, and its review
+    warns about the single changes the new series drops.
+  - Delete > This and following has no confirmation step, like Whole series.
+  - After a split, the detail page still follows the old series; the tapped
+    date is now past its end, so it shows the old series' first occurrence.
+    See the `split_series` flow in section 2.
 
 A changed occurrence's detail page shows the line "This occurrence was
 changed." above the table, a **Series time** row when its time differs from
@@ -518,12 +583,23 @@ Getters for every field except `deleted`:
 | `recurrence` | `fn recurrence(&self) -> Option<&Recurrence>` | Returns how the event repeats, if it does. |
 | `category` | `fn category(&self) -> Category` | Returns work or personal. |
 | `time_proposals` | `fn time_proposals(&self) -> &[TimeProposal]` | Returns the open time proposals. |
+| `occurrence_responses` | `fn occurrence_responses(&self) -> &BTreeMap<NaiveDate, BTreeMap<Name, Response>>` | Returns the answers to single occurrences (6e). |
 | `private` | `fn private(&self) -> bool` | Returns whether the event is private. |
 | `created_by` | `fn created_by(&self) -> Name` | Who created the event. |
 | `last_changed_by` | `fn last_changed_by(&self) -> Name` | Who last actually changed the event. |
 
 There's no public getter for `deleted`; only `EventRecord` (in the same
-module) checks it.
+module) checks it. `created` has no getter either; only `Agenda` reads it.
+
+Answer and proposal helpers (6e), and splitting a series (cleanup pass):
+
+| Method | Signature | What it does |
+| -------- | ----------- | -------------- |
+| `response_for` | `fn response_for(&self, name: Name, date: Option<NaiveDate>) -> Option<Response>` | `name`'s answer for the occurrence whose original date is `date`, if they gave one, else their whole-event answer. `None` if they're not on the role list. |
+| `counterparty` | `fn counterparty(&self, proposal: &TimeProposal, name: Name) -> bool` | Whether `name` has a say on `proposal`: an Owner, or someone invited to the event (`calendar: false`) who accepted the time it would change (for one occurrence, their answer for it). Never the proposer, never a layer entry. |
+| `agreed` | `fn agreed(&self, proposal: &TimeProposal, name: Name) -> bool` | Whether `name` has agreed. The Owners answer as one: once the proposer or any Owner has agreed, they all have. |
+| `waiting` | `fn waiting(&self, proposal: &TimeProposal) -> BTreeSet<Name>` | The counterparties who still have to agree, worked out now. The first Owner stands for all Owners. Empty once it can go through. |
+| `split` | `fn split(&self, from: NaiveDate) -> Option<(Recurrence, Event)>` | "This and following events" from `from`: the rule that ends this series the day before, and the rest as a series of its own starting on `from` at the series' time. The rest keeps the role list and everyone's whole-event answers, and takes the exceptions, single answers and occurrence proposals on or after `from`; whole-series proposals aren't carried. `None` if `from` isn't an occurrence after the first, or the rule can't start on it. `Recurrence::split(start, from)` does the same for the rule; a `count` goes down by the rule dates before `from`. |
 
 Helpers for the new-event forms:
 
@@ -729,13 +805,13 @@ AIR stores data with postcard, which can't read old data once a stored type
 changes, and an app that opens an instance of an old layout fails at launch.
 So changing the fields of `Event`, `Attendee`, `Override`, `Recurrence`,
 `EventInit`, `EventRecord` or `Settings` needs a new contract id
-(`CoconutEventV6`, `CoconutSettingsV6` today). The same goes for `Busy`,
+(`CoconutEventV7`, `CoconutSettingsV6` today). The same goes for `Busy`,
 `BusyBlock` and `MeetingRequest`. Postcard stores enum variants
 by position, so new variants of `EventMessage`, `SettingsMessage`,
 `BusyMessage`, `RequestMessage`, `Exception`, `Frequency` and the like are only appended and need no new id.
 That's fine before release, because nobody uses Coconut yet.
 
-**`EventRecord`** (`Id::hash("CoconutEventV6")`): one event in its own
+**`EventRecord`** (`Id::hash("CoconutEventV7")` since 6e): one event in its own
 instance, shared with everyone on its role list who may see it.
 
 - `EventInit { id: EventId, event: Box<Event>, replaces: Option<EventId> }`.
@@ -748,7 +824,13 @@ instance, shared with everyone on its role list who may see it.
   `created_by` to the signer; if the role list names no Owner, the signer
   becomes one. An event that can't be stored (blank title, invalid timing or
   repeat rule, or starting exceptions on a new event) is kept `deleted`,
-  since `init` can't refuse it. Since 7a, `private` is cleared only if a
+  since `init` can't refuse it. A new event also starts with an empty
+  `occurrence_responses`; a re-key keeps it, pruned. Since 6e, `init` keeps
+  proposals with valid timing from a proposer who may still propose (a detach
+  or re-key carries them), then prunes and settles the event. A deleted event
+  skips pruning and settling, and since the cleanup pass `init` prunes a rule
+  only if it's valid, so an init with `interval: 0` and a `count` can't panic.
+  Since 7a, `private` is cleared only if a
   `calendar: true` entry isn't an Owner (`may_be_private`; see "Private
   events" under Visibility).
 - `EventMessage`, in this order (append only): `Delete`, `SetTitle`,
@@ -757,15 +839,19 @@ instance, shared with everyone on its role list who may see it.
   `ChangeOccurrence { date, changes }`, `RestoreOccurrence { date }`,
   `AddAttendee { name, role }`, `SetAttendeeRole { name, role }`,
   `RemoveAttendee { name }`, `Respond { response }`, `MarkReplaced { by }`,
-  `DetachOccurrence { date, by }` (appended in 6d).
-  Planned appends for 6e: `RespondOccurrence { date, response }`,
-  `ProposeTime` and `AnswerProposal`.
+  `DetachOccurrence { date, by }` (appended in 6d),
+  `RespondOccurrence { date, response }`,
+  `ProposeTime { occurrence: Option<NaiveDate>, timing: Timing }` and
+  `AnswerProposal { proposer: Name, occurrence: Option<NaiveDate>, agree: bool }`
+  (appended in 6e).
 - `apply` looks up the sender's role on the list and ignores the message
-  unless that role allows **every** action it needs (section 4). `Respond`
-  needs only that the sender is on the list. A replaced event ignores every
+  unless that role allows **every** action it needs (section 4). `Respond`,
+  `RespondOccurrence` and `AnswerProposal` need only that the sender is on the
+  list. A replaced event ignores every
   message. A deleted event takes only `MarkReplaced`. No message can add,
   remove or demote an Owner. `last_changed_by` moves only if the event
-  changed; `Respond` never moves it.
+  changed; `Respond` never moves it, and answering or proposing moves it only
+  when a proposal goes through and changes the time or repeat.
 
 **`Settings`** (`Id::hash("CoconutSettingsV6")`): one user's private
 settings, never shared. `init` is `()`, so every device signed in as the
@@ -838,7 +924,8 @@ may send Busy messages, and a Busy re-key would strand open requests.
   `accept` creates the event first, then sends `Answer { accepted: true }`;
   `decline` sends `Answer { accepted: false }`.
 - It stores a `Timing`: if the 6e bump changes `Timing`'s layout, this
-  contract needs `CoconutRequestV8` at the same time (see "Still open").
+  contract needs `CoconutRequestV8` at the same time. The 6e bump left
+  `Timing` unchanged, so `CoconutRequestV7` stayed.
 
 **Versioning plan (decided 2026-12-10).** `CoconutEventV6` and
 `CoconutSettingsV6` don't change through step 7 (step 7 adds only the new
@@ -847,7 +934,12 @@ may send Busy messages, and a Busy re-key would strand open requests.
 (see Exceptions); any other event layout change is batched into that same
 bump, so there is only ever one reset. Step 7 adds the new Busy contract id
 instead of changing an existing one. Appended enum variants (`RespondOccurrence`,
-`Exception::Detached` and the like) need no bump.
+`Exception::Detached` and the like) need no bump. Done in 6e (committed
+`776f32e`): the event contract is `CoconutEventV7`, with `occurrence_responses`
+and `created` added to `Event`. `Timing` didn't change, so `CoconutBusyV7`
+and `CoconutRequestV7` stayed. The People simplification (`010043d`) and the
+cleanup pass (`a6e042c`) bumped nothing and added no message, field or
+variant.
 
 **Creating:** `EventRecord::create(ctx, settings, event)` makes the creator
 an Owner (response `Accepted`) and adds everyone in the creator's People
@@ -905,23 +997,64 @@ which is fine because exceptions are few.
 | `ChangeOccurrence { date, changes }` | The action for each field it changes (e.g. `Time` for `timing`) | Sets the exception for the occurrence on its original date `date`. Replaces any earlier changes to that occurrence. Does nothing if the occurrence is cancelled. |
 | `RestoreOccurrence { date }` | The actions for the fields it had changed | Removes a `Changed` exception, so the occurrence goes back to matching the series. Does nothing if the occurrence is cancelled. |
 | `EventMessage::DetachOccurrence { date, by }` (sent by the client flow `EventRecord::detach_occurrence`) | `Delete` and `Attendee` on the series | Built in step 6d. Turns one occurrence into a standalone event (see "Inviting someone to one occurrence" in section 1): `detach_occurrence` creates and shares the new event first, then sends `DetachOccurrence { date, by }` to the series, which stores `Exception::Detached { by }` on `date`. With per-event instances the two can't be one message, so a lost second message shows the occurrence twice, never zero times (unless the contacts filter hides the new event; see "Inviting people"). |
-| `SplitSeries { id, from, new_id, changes }` | `Recurrence`, `Create`, and the action for each field it changes | Planned for after the first pass; not built. "This and following events". |
+| `EventRecord::split_series(ctx, series, from, changes)` (a client flow, not a message) | `Recurrence`, and the action for each field `changes` sets (`Delete` when deleting) | Built in the cleanup pass (committed `a6e042c`), with no contract change. "This and following events": `changes` is an `Override` of the new values for Edit details or Change time, or `None` to delete. |
 
-`split_series` must be one message. As two messages (change `until`, then
-create the new series), the series would silently stop early if the second
-never arrived, and AIR's pending state has no way to report that. When
-`SplitSeries` is applied, all of this happens at once:
+With per-event instances, "This and following events" touches two instances,
+so it can't be one message. The worry about two messages was the order:
+changing `until` first and then creating the new series would make the series
+silently stop early if the second never arrived. So `split_series` works like
+`detach_occurrence`: it creates and shares the new series first, and shortens
+the old one last. If a message is lost, the rest shows twice, never zero
+times. As built:
 
-- The old series' `until` is set to the day before `from`.
-- A new series is created starting on `from`, with `changes` applied and the
-  same attendees.
-- Every exception dated on or after `from` is **moved** to the new series, so
-  none are left behind where they no longer apply. Open time proposals for
-  occurrences on or after `from` move with them.
-- Open time proposals for the whole series (`occurrence: None`) are cancelled.
+- It sends nothing unless this user's role allows `Recurrence` plus every
+  action `changes` needs, `changes` sets something, and the series isn't
+  deleted or replaced.
+- If `from` is the first occurrence, it changes or deletes the whole series
+  directly: `Delete`, or one `SetTitle` / `SetLocation` / `SetInfo` /
+  `SetLink` / `SetTiming` per field in `changes`.
+- **Delete "This and following"** only sends `SetRecurrence` with `until` set
+  to the day before `from`. `SetRecurrence` already prunes later exceptions,
+  single answers and occurrence proposals.
+- **Edit details / Change time "This and following":**
+  1. The rest of the series is built with `Event::split(from)` and `changes`
+     applied. A new time goes through the same code as `SetTiming`, so the
+     rule moves with it and its exceptions are pruned, and every proposal on
+     the new series is dropped. If the new time doesn't fit the rule, nothing
+     is sent.
+  2. The exceptions and single answers are taken out, and the new series is
+     created and shared with the same role list (not the People defaults).
+  3. Its exceptions are sent to it as messages: `CancelOccurrence`,
+     `ChangeOccurrence` or `DetachOccurrence { by }`. The splitter's own
+     single-occurrence answers are sent too (`RespondOccurrence`).
+  4. Only then is `SetRecurrence` (ending the day before `from`) sent to the
+     old series, which prunes its exceptions, single answers and occurrence
+     proposals on or after `from`.
+- The old series ends by `until`, even if it ended by `count`. The new series
+  keeps `until` or `count`; a `count` goes down by the rule dates before
+  `from` (cancelled and detached dates included).
+- A new instance can't start with exceptions or single answers: `init` stores
+  a non-rekey init with exceptions as `deleted` and clears
+  `occurrence_responses`. So they are replayed after the create. Two
+  consequences:
+  - If a replay message is lost, that exception is missing on the new series;
+    for example, a cancelled occurrence comes back.
+  - **Other attendees' single-occurrence answers can't be carried over.**
+    `RespondOccurrence` answers only for the sender, so everyone else falls
+    back to their whole-event answer on the new series. Carrying them would
+    need an init allowed to carry them, which means a `CoconutEventV8` bump.
+- Open time proposals for occurrences on or after `from` go in the new
+  series' init. `init` then settles them using whole-event answers only, so a
+  proposal whose last waiting counterparty had a single "Accepted" answer
+  could go through as soon as the new series is made. That's rare.
+- Open time proposals for the whole series (`occurrence: None`) are not
+  carried to the new series, and `SetRecurrence` drops them on the old one.
   Nobody agreed to a time for the new series, and keeping them on only the old
   half would quietly change what people agreed to.
-- Attendees' responses to the series carry over to the new series.
+- Attendees and their whole-event responses carry over to the new series.
+- The new series' creator (`created_by`, `created_on`) is the user who split
+  it, as with a detached occurrence, so it passes the contacts filter through
+  the old series' members.
 
 **Editing and attendees:** each message replaces one field, or adds or removes
 one person. Callers send it with `record.send(...)`.
@@ -941,7 +1074,9 @@ one person. Callers send it with `record.send(...)`.
 | `SetCategory { category }` | `Category` |
 | `SetPrivate { private }` | `Privacy` |
 | `Respond { response }` | none: the sender only has to be on the role list |
-| `RespondOccurrence { date, response }` | none: the sender only has to be on the role list (planned, step 6e) |
+| `RespondOccurrence { date, response }` | none: the sender only has to be on the role list (6e) |
+| `ProposeTime { occurrence, timing }` | `ProposeTime` (6e) |
+| `AnswerProposal { proposer, occurrence, agree }` | none: the sender only has to be on the role list, and must be a counterparty (6e) |
 
 `SetRecurrence` with `None` stops the event repeating. `SetTiming` also
 cancels every open time proposal on the event. There is no message that adds
@@ -956,7 +1091,10 @@ Step 5 (2026-11-24) added `created_by` and `last_changed_by` on `Event`, and
 `creator` and `members` on `Calendar`, and bumped the id to V4. Step 6b
 (2026-12-09) replaced the `Calendar` with per-event `EventRecord` (V5, then
 V6 when `Attendee` gained `calendar`) and a private `Settings` (V5, then V6
-when it gained nicknames). Each bump started with no data.
+when it gained nicknames). Step 6e (2026-12-11) added `occurrence_responses`
+and `created` to `Event`, appended `RespondOccurrence`, `ProposeTime` and
+`AnswerProposal`, and bumped the event id to V7. Each bump started with no
+data.
 
 **Checking a recurrence.** `Recurrence::is_valid(&self, timing: &Timing) ->
 bool` is the one rule the forms and `apply` share. A recurrence is valid when:
@@ -998,7 +1136,7 @@ In `apply`:
   `Cancelled` or `Detached`.
 - `ChangeOccurrence` is also ignored if the occurrence is cancelled, `title`
   is set but blank, `timing` is set but not valid, `responses` isn't empty
-  (answers go through `RespondOccurrence`, step 6e), or nothing is left to change after cleaning. Cleaning trims
+  (answers go through `RespondOccurrence`, 6e), or nothing is left to change after cleaning. Cleaning trims
   the text fields (`location`, `info` and `link`) with `Event::optional` (a
   blank one becomes `Some(None)`, "cleared").
 - `RestoreOccurrence` removes a `Changed` exception and does nothing on
@@ -1042,9 +1180,9 @@ occurrence.
 | Message | Who can use it |
 | -------- | ---------------- |
 | `Respond { response }` | An attendee on the role list, for their own response only (whole event). |
-| `RespondOccurrence { date, response }` (planned, step 6e) | An attendee on the role list, for their own answer to one occurrence. |
-| `propose_time` (planned, step 6e) | Anyone with the `ProposeTime` action: Owner, Editor and Viewer, so invitees can (decided 2026-12-10). With `occurrence`, proposes moving just that one. Availability members can't; they send a `MeetingRequest` (step 7b). |
-| `answer_proposal` (planned, step 6e) | A counterparty (see `TimeProposal`). |
+| `RespondOccurrence { date, response }` (6e) | An attendee on the role list, for their own answer to one occurrence. |
+| `ProposeTime { occurrence, timing }` (6e) | Anyone with the `ProposeTime` action: Owner, Editor and Viewer, so invitees can (decided 2026-12-10). With `occurrence`, proposes moving just that one. Availability members can't; they send a `MeetingRequest` (step 7b). |
+| `AnswerProposal { proposer, occurrence, agree }` (6e) | A counterparty (see `TimeProposal`) who hasn't agreed yet. |
 
 Deleting doesn't remove anything, because data sent to AIR is permanent. A
 deleted event or cancelled occurrence is only marked, and the app stops showing
@@ -1076,13 +1214,15 @@ their AIR `Name`.
    instance arrives. Coconut shows an event only if the sender of its init is
    this user or a contact: someone with a `Profile` on this device, or in the
    user's People defaults. Others are dropped silently, and appear once the
-   user adds the sender as a contact. A hide list (`HideEvent`, `HideSender`)
-   exists in `Settings`; it has no screen yet.
+   user adds the sender as a contact. The hide list (`HideEvent`,
+   `HideSender`) in `Settings` has screens since the cleanup pass: Hide event,
+   Block sender and People > Hidden & blocked (see "Inviting people" screens).
 4. **Attendees answer inside the event's instance.** `Respond` is a message
    to that instance, signed by the attendee, so the owner sees each answer and
-   who gave it. In 6c an answer covers the whole event; per-occurrence answers
-   come in 6e (`RespondOccurrence`, stored in a new map on `Event`).
-   `propose_time` and `answer_proposal` are 6e.
+   who gave it. In 6c an answer covered the whole event; since 6e an invitee
+   can answer one occurrence (`RespondOccurrence`, stored in
+   `occurrence_responses` on `Event`), and `ProposeTime` and `AnswerProposal`
+   are built.
 5. **Removing an attendee** takes them off the list, but they still hold the
    instance's key. If the event is over, they're simply dropped. Otherwise the
    event moves to a **new instance** that they don't hold: a copy without them
@@ -1179,17 +1319,62 @@ Screens (step 6):
   not a separate Invitation page (built in 6c). While the answer is Pending it
   shows "You're invited."; the table gets **From** (the event's Owner, by
   nickname where set) and **Your answer** rows, and the actions are Accept,
-  Tentative and Decline (`respond`). A repeating event says "Applies to every
-  occurrence.", because answers cover the whole series until 6e. In 6e the
-  "This occurrence / All" picker of screen 27 and Propose new time (Viewers
-  included) arrive; Propose new time is hidden until then.
+  Tentative and Decline (`respond`). Since 6e, on a repeating event Accept,
+  Tentative and Decline first ask Which Events? (This occurrence sends
+  `RespondOccurrence`, Whole series sends `Respond`), and picking the answer
+  already given there sends nothing. Under the table, the answer-scope line
+  says "This answer is for this occurrence only." or "This answer is for every
+  occurrence.". "Your answer" and "You're invited." use the answer for this
+  occurrence. Propose new time (Viewers included) is built.
 - **Propose new time** (UI: see 28, step 6e): for a repeating event, a choice of this
-  occurrence or the whole event first, then Date, Start Time, End Date, End
+  occurrence or the whole event first (Which Events?, which never offers This
+  and following events here), then Date, Start Time, End Date, End
   Time, a review of the current and proposed times, and Success. There's no
-  message field.
-- **Proposal review** (UI: see 29, step 6e): what a counterparty sees. It shows who
-  proposed, the current and proposed times, and who has agreed so far, with
-  Agree and Decline buttons (`answer_proposal`).
+  message field. It keeps the event's kind, with no Timed / All-day choice: a
+  timed event gets Date, Start Time, End Date and End Time in the event's
+  zone, and an all-day event gets First Day and Last Day. The review is
+  "Propose Time Review" (Current and Proposed), and Success is "Time
+  Proposed": "New time proposed", or "Time not proposed." if the time is
+  unchanged. It shows for Owners, Editors and Viewers, but since the cleanup
+  pass it's hidden on a solo event: one with no attendee other than this user
+  who is an Owner or an invited attendee (`calendar: false`). People who get
+  the event only through the Owner's calendar don't count, so an Owner's
+  event with only People-default entries shows no Propose new time.
+- **Time proposals** (6e): the event page lists the open proposals for the
+  whole event and for the viewed occurrence under "Time proposals". A row's
+  title is the proposed time, and its subtitle "From {name} · This occurrence
+  / Every occurrence · N agreed" (N counts the proposer); rows waiting for
+  this user have a dot. Invites has a **Time proposals (N)** section after
+  Meeting requests, with the proposals waiting for this user on events that
+  aren't over, soonest first, each with a dot and "From {name} · Thu 19 Nov,
+  6 PM". It's read from the `EventRecord` list the page already watches, so
+  Invites stays within chk's 4 watches.
+- **Proposal review** (UI: see 29, step 6e): what a counterparty sees. The page
+  "Proposal Review" shows "{name} proposed a new time[ for Tue 1 Dec].", the
+  Current and Proposed tables, and an "Answers" table: the proposer
+  "Proposed", each approval "Agreed", each counterparty still waited on
+  "Waiting". A counterparty who hasn't agreed yet gets Agree and Decline
+  (`AnswerProposal`); Decline closes the page, as on the Meeting Request
+  page. Everyone else sees a status line instead. Once the proposal is gone,
+  it says "Everyone agreed, so the time changed." or "This proposal is no
+  longer open."
+- **Hide event and Block sender** (cleanup pass, committed `a6e042c`): an
+  event this user doesn't own (holds no Owner entry on) gets a **Hide event**
+  action, and **Block sender** too when someone else made its instance
+  (`created_on`). Both ask first:
+  - Hide Event: "Hide {title}?" / "It won't show in your calendar or Invites.
+    You can unhide it in People, under Hidden & blocked." (Hide / Cancel).
+    Hide sends `HideEvent` for the instance and closes both pages.
+  - Block: "Block {name}?" / "All events and meeting requests from them will
+    be hidden, and so will their busy times. You can unblock them in People,
+    under Hidden & blocked." (Block / Cancel). Block sends `HideSender` and
+    closes both pages. The same page opens from **Block** on a Shared with me
+    person's page.
+  - Block goes by `created_on`, who signed the init, because that's what
+    `Settings::hidden` and `Agenda::new` check. Blocking from a Shared with me
+    page blocks the calendar's owner, which hides the events they made, their
+    busy times and their meeting requests, but not events their Editors made
+    in their calendar.
 
 Open questions:
 
@@ -1238,8 +1423,11 @@ Screens (step 5, updated in 6a and 6b):
 - **People** is a root tab (UI: see 20), beside Home. It is this user's own
   sharing defaults: everyone listed gets **every new event this user
   creates**, with the listed role, as a `calendar: true` entry. Changing it
-  never touches events already made, so "Change role" and "Remove" affect new
-  events only. The user is listed first, marked "created this calendar", and
+  never touches events already made, so until the People simplification,
+  "Change role" and "Remove" affected new events only; since then (committed
+  `010043d`), Remove and a change to Availability also take the person off
+  upcoming events this user manages (see "Person detail"). The user is listed
+  first, marked "created this calendar", and
   "(you)". The user has no detail page (nothing to change or remove). Add
   Person, Rename, Change role and Remove always show: they are this user's own
   settings, not gated by role. Rename sets a private nickname
@@ -1266,21 +1454,38 @@ Screens (step 5, updated in 6a and 6b):
   shared), what it sees and what they can do. That page's help text under
   the AirName reads "Turn it on to see their events in your calendar. Your role
   comes from the events they've shared with you." (2026-12-10). The page also
-  has Rename, Change role, **Stop sharing** and Remove. Under the table an
+  has Rename, Change role and Remove. Under the table an
   **AirName** block shows the person's full `Name` string, wrapped, with a Copy
-  button, for people in People and under Shared with me (6c). Remove asks for
-  confirmation (Remove / Cancel) and says "They'll stop getting new events.
-  Events they already have stay shared." **Stop sharing** (7a) is the bulk
-  "Stop sharing past events". Its confirmation is titled "Stop sharing past
-  events?" and says "They'll be taken off every event that isn't over yet and
-  that you can manage. They keep anything they already saw." (Stop sharing /
-  Cancel). `EventRecord::stop_sharing` then calls `remove_attendee` for each
-  held event that isn't deleted, replaced or over, where the person is on the
-  list but not as an Owner and this user may manage attendees. The result page
-  "Stopped Sharing" says "N events stopped sharing with them." ("1 event
-  stopped sharing with them." for one, "No events to stop sharing." for
-  none). It doesn't touch Busy or People. Someone already removed from People
-  has no person page, so Stop sharing can't reach them. chk's role list always starts on the
+  button, for people in People and under Shared with me (6c). The separate
+  **Stop sharing** action (7a) was removed in the People simplification
+  (committed `010043d`):
+  - **Remove** asks "Remove {name}?" / "They'll be removed from People and
+    taken off every upcoming event you manage. Past events stay as they are."
+    (Remove / Cancel). It first runs `EventRecord::stop_sharing`, which calls
+    `remove_attendee` for each held event that isn't deleted, replaced or
+    over, where the person is on the list but not as an Owner and this user
+    may manage attendees. Then it sends `RemoveDefault`, and re-keys Busy if
+    they were Availability. The confirm page and the person page close, and a
+    **Person Removed** page opens over the People list: the avatar, "{name}
+    removed from People." and the count, "Taken off N upcoming events. Past
+    events stay as they are." ("1 upcoming event" for one), or "They weren't
+    on any of your upcoming events." for none. Done closes it.
+  - **Change role** ends with a **Change Role Review** page: a Current → New
+    table and a note. Changing to Availability: "They'll be taken off every
+    upcoming event you manage and will see only when you're busy. Past events
+    stay as they are." Any other change: "Events they already have stay as
+    they are. They'll get every new event you create, with this role." Same
+    role: "Their role stays the same." On submit, a change to Availability
+    runs `EventRecord::stop_sharing` first, then `SetDefault`, and shares the
+    current Busy with them. Changes between Viewer, Editor and Owner, and
+    upgrades from Availability, leave existing events alone; leaving
+    Availability still re-keys Busy. There's no result page; the flow returns
+    to the person page.
+  - `EventRecord::stop_sharing` skips events where the person is an Owner, and
+    events this user can't manage attendees on, so such events stay shared;
+    the copy says "every upcoming event you manage" for that reason. Past
+    events are unchanged. Someone already removed from People has no person
+    page, so nothing reaches them. chk's role list always starts on the
   first option, so Change role puts the current role first and marks it, rather
   than leaving Availability selected by default. The person page's "Can" row
   (`Role::abilities`) was shortened on 2026-12-10 so it fits on the iPhone
@@ -1301,11 +1506,21 @@ Screens (step 5, updated in 6a and 6b):
   the same event-derived role and could mislead, for example "You can see
   their calendar" when the owner had set the user to Availability. The role shown is the user's role on that owner's
   newest event (decided 2026-12-10), built in 6d as the role on the event that
-  **starts** latest, because events store no creation time and `EventId` is random: `Agenda::new` sorts each
+  **starts** latest, because events stored no creation time and `EventId` is random: `Agenda::new` sorted each
   owner's layer events by (owner, start, id), where start is
-  `Timing::starts(Tz::UTC)`, and a tie goes to the larger `EventId`. Whether
-  the 6e bump should add a creation time so "newest" can mean newest created
-  is open.
+  `Timing::starts(Tz::UTC)`, and a tie goes to the larger `EventId`. Since 6e,
+  `Event` stores `created`, so `Agenda::new` sorts each owner's layer events
+  by (owner, `created`, start, id), and "newest" means newest created.
+- **Hidden & blocked** (cleanup pass, committed `a6e042c`): a row at the
+  bottom of People, shown only while something is hidden or blocked, with a
+  subtitle of the counts, e.g. "2 events hidden · 1 person blocked". It opens
+  the **Hidden & blocked** page: each hidden event as a "Hidden event" table
+  with Title and Time (or a short form of its id if it isn't held here) and
+  **Unhide** (`UnhideEvent`), and each blocked person as a "Blocked" table
+  with **Unblock** (`UnhideSender`). With nothing left it says "Nothing is
+  hidden or blocked."
+- A Shared with me person's page has a **Block** action (cleanup pass) that
+  opens the Block confirmation (see "Inviting people" screens).
 - Availability members (since 7a and 7b): they get the Owner's Busy
   instance, not events (see Visibility). The person page and the Add Person
   review say "They see when you're busy, but no titles or details. Their
@@ -1427,16 +1642,20 @@ re-key. The role table's "can't see private
 events" for Editors is about calendar sharing: someone invited to a private
 event sees it.
 
-**Removing someone from People (decided 2026-12-10).** In 1.0 it affects new
-events only: they stop getting new events, and events they already hold stay
-shared. Removing them from one event (re-key, see "Inviting people") is the
-only way to cut off an existing event.
+**Removing someone from People (decided 2026-12-10; changed by the People
+simplification, committed `010043d`).** As decided, in 1.0 it affected new
+events only: they stopped getting new events, and events they already held
+stayed shared. Since the People simplification, Remove and a change to
+Availability also take them off every upcoming event this user manages (see
+"Person detail" in section 3). Past events stay as they are.
 
 > **Pre-release security requirement.** Before ANY public release, Coconut
 > needs a bulk **Stop sharing past events**: re-key every event that isn't
 > over and that the person is on, so removal really removes access. It was
-> built in 7a as the person page's **Stop sharing** action (see the People
-> screens in section 3).
+> built in 7a as the person page's **Stop sharing** action. The People
+> simplification (committed `010043d`) removed that action and made **Remove**
+> and **Change role → Availability** run the same `EventRecord::stop_sharing`
+> on upcoming events (see the People screens in section 3), which meets it.
 
 Costs of this design:
 
@@ -1465,7 +1684,8 @@ not on). `None` means **My calendar**.
   events from that owner.
 - A layer starts **hidden**. People > Shared with me lists each layer with the
   user's role on that owner's event that starts latest (decided 2026-12-10
-  as "newest"; built in 6d, because events store no creation time; it replaced
+  as "newest"; built in 6d, because events stored no creation time (since 6e
+  it's the newest created, by `created`); it replaced
   the most powerful role on any of that owner's events, which went stale
   because roles are per event) and a Show/Hide action
   (`ShowCalendar`/`HideCalendar`, stored in `Settings.shown_calendars`). Shown
@@ -1551,7 +1771,7 @@ Four-role permissions (Gus, 2026-11-24; `ProposeTime` for Viewer added 2026-12-1
 | `Recurrence` | `recurrence`'s `frequency` and `until` |
 | `Attendee` | `attendees` (adding and removing attendees) |
 | `Link` | `link` |
-| `ProposeTime` | `time_proposals` (adding a proposal). Held by every role. Not wired until step 6e, where it serves invitees (Viewers included). For Availability it means a new-meeting request, its own `MeetingRequest` instance (built in 7b), since they can't hold an event. Editor and Owner can already set the time. |
+| `ProposeTime` | `time_proposals` (adding a proposal with `ProposeTime`). Held by every role. Wired in step 6e, where it serves invitees (Viewers included); since the cleanup pass, Propose new time is hidden on solo events. For Availability it means a new-meeting request, its own `MeetingRequest` instance (built in 7b), since they can't hold an event. Editor and Owner can already set the time. |
 | `Privacy` | `private` (hides the event from `calendar: true` entries; see Visibility) |
 | `Category` | `category` |
 | `Members` | Someone's role on an event (`SetAttendeeRole`). Owner only since 6c. People defaults are the user's own `Settings` and aren't gated by it. |
@@ -1605,7 +1825,8 @@ needs. `Respond` never moves `last_changed_by`.
   ramp2 3.0.4. Until then, access is cut off by rebuilding instances. Decided
   2026-12-10: in 1.0, removing someone from People stops new events only, and a
   bulk "Stop sharing past events" is required before any public release (see
-  section 3, Visibility).
+  section 3, Visibility). Since the People simplification (`010043d`), Remove
+  and a change to Availability take them off upcoming events.
 
 ------
 
@@ -1621,8 +1842,9 @@ ownership and permissions model.
   label.
 - **Time zones and multi-day events** (see `Timing`).
 - **Repeating events**, with exceptions: any occurrence can be changed or
-  cancelled on its own, as in Google Calendar ("this occurrence" or "whole
-  series"; "this and following" comes after the first pass).
+  cancelled on its own, as in Google Calendar ("this occurrence", "this and
+  following" or "whole series"; "this and following" built in the cleanup
+  pass).
 - **Editing events** (the editing methods in section 2).
 - **Inviting other Coconut users** (see "Inviting people" in section 2).
 - **Roles, visibility and time proposals** (sections 3 and 4).
@@ -1637,7 +1859,7 @@ ownership and permissions model.
 | View | Shows |
 |------|-------|
 | Month | chk has no grid component, so it's a list, not a grid: one section per month, for 13 months from `Event::window_start()` (so a date nearly a year ahead is on screen), and one row per day with the day number, the weekday and a summary on the right. A day with one event shows its start time (or "All day") and title, e.g. "9:30 AM Standup" or "11 PM Night", even after it has ended. An overnight event (timed, under 24 hours, started on an earlier day in the viewer's zone) shows only on the day it starts; its tail isn't shown on the month row for the next day, as in Google Calendar, though that day's Day view still lists it ("until 2:30 AM"). A day whose only occurrence is such a tail has no summary but still opens its Day view. A timed event of 24 hours or more shows on every day it covers: on a later day the summary shows when it ends, e.g. "until 10 AM Weekend", or "until 13 Dec Weekend" on a middle day. Long summaries are shortened with "…" to fit the row (`DayScreen::fit_label`). The category isn't shown: the right-hand text is one line; the Day view shows the category. Today is marked with a dot and "Today" in the subtitle, and is `Timing::today()` (the current date in the viewer's time zone). A multi-day event (all-day, or timed for 24 hours or more) appears on every day it covers. Tapping a day opens its Day view, including empty and past days. Every row shows a chevron, because chk shows one on any row with a flow. The root's one header icon is free (UI: see 01, 19). |
-| Day | Every occurrence on one day, from `Agenda::on`: all-day events first, then the rest by start time. It's a list, not an hour grid. The page title is the short date, e.g. "Wed 25 Nov" (chk cuts longer titles). Each row shows the title, the category label (with the location, or that it repeats), and the time in the viewer's time zone (`DayScreen::time_label`: "9:30 PM–10 PM" on one day, "from 11 PM" on the first day of an overnight event, "until 1 AM" on the last, or "until 6 Dec" on a middle day). The title and the time are shortened with "…" to fit (`DayScreen::fit_label`). Tapping a row opens the event detail page, which has edit and delete. Editing or deleting an occurrence of a repeating event asks Which Events?: This occurrence or Whole series (UI: see 16). A day with no events (including one opened empty from the month, or after deleting or cancelling the last event while its page is open) shows "No events on this day." On today and later days (`Timing::today()`), a **Create Event** bumper opens the new-event flow starting on that day; on an empty such day the button sits under that message. A past day has no button. A display page can't swipe, so going to another day means going back to the month (UI: see 18). |
+| Day | Every occurrence on one day, from `Agenda::on`: all-day events first, then the rest by start time. It's a list, not an hour grid. The page title is the short date, e.g. "Wed 25 Nov" (chk cuts longer titles). Each row shows the title, the category label (with the location, or that it repeats), and the time in the viewer's time zone (`DayScreen::time_label`: "9:30 PM–10 PM" on one day, "from 11 PM" on the first day of an overnight event, "until 1 AM" on the last, or "until 6 Dec" on a middle day). The title and the time are shortened with "…" to fit (`DayScreen::fit_label`). Tapping a row opens the event detail page, which has edit and delete. Editing or deleting an occurrence of a repeating event asks Which Events?: This occurrence, This and following events or Whole series (UI: see 16). A day with no events (including one opened empty from the month, or after deleting or cancelling the last event while its page is open) shows "No events on this day." On today and later days (`Timing::today()`), a **Create Event** bumper opens the new-event flow starting on that day; on an empty such day the button sits under that message. A past day has no button. A display page can't swipe, so going to another day means going back to the month (UI: see 18). |
 
 **Month summary for a day with several events.** The row shows the first timed
 event that hasn't ended yet (an event in progress stays shown until it ends).
@@ -1746,7 +1968,8 @@ Done:
    device's reconciler, sharing and re-keying Busy for Availability defaults,
    Availability layers in Shared with me and shown as "Busy" blocks in Home;
    private hides only from layer entries (`may_hold`); the person page's
-   Stop sharing.
+   Stop sharing (later removed by the People simplification, which folded it
+   into Remove and Change role).
 7b. Meeting requests from Availability people (committed `3533865`,
    2026-12-10): the `MeetingRequest` contract (`CoconutRequestV7`), the
    Propose a Meeting form and Your requests on the shared page, and Invites'
@@ -1754,16 +1977,26 @@ Done:
 
    7a and 7b are not yet hand-tested; Gus tests all of step 7 together.
 
+6e. The one `CoconutEventV7` bump, at the start: the per-occurrence answers map
+   on `Event`, with `created` (committed `776f32e`, 2026-12-11). Then
+   `RespondOccurrence`, invitee time proposals (Viewers included) and Proposal
+   review (UI: see 27, 28, 29), with the drop rules for answers and proposals
+   when an occurrence is cancelled, moved or pruned. The Availability flow is
+   not here: it was built in 7b.
+
+People simplification (committed `010043d`, 2026-12-11): the separate Stop
+sharing action is gone; Remove and Change role → Availability take the person
+off upcoming events this user manages, and Change role has a review page.
+
+Final cleanup pass (committed `a6e042c`, 2026-12-11): "This and following
+events" (`EventRecord::split_series`, a client flow with no contract change),
+Hide event and Block sender with People > Hidden & blocked, the `interval: 0`
+safety guard in `init`, and Propose new time hidden on solo events.
+
 Left:
 
-6e. The one `CoconutEventV7` bump, at the start: the per-occurrence answers map
-   on `Event` (any other event layout change goes into it). Then
-   `RespondOccurrence`, invitee time proposals (Viewers included) and Proposal
-   review (UI: see 28, 29), with the drop rules for answers and proposals when
-   an occurrence is cancelled, moved or pruned. The Availability flow is not
-   here: it was built in 7b.
-After the first pass: `SplitSeries` ("This and following"), the hide-list and
-block-sender screens, the History log (UI: see 23), notifications.
+The History log (UI: see 23) stays as Created by / Last changed by on the
+event detail page, and notifications are out of 1.0.
 
 ### After 1.0
 
@@ -1851,10 +2084,14 @@ end of this section). The open questions in sections 2 and 4 still stand.
   to the whole series until 3b. Superseded by 3b (see Exceptions).
 - **Ask the scope before or after editing?** Decided 2026-11-17: before (Which
   Events?, then the flow), as design v1 shows (UI: see 16).
-- **"This and following."** Not in 3b; it comes later.
+- **"This and following."** Not in 3b; built in the cleanup pass (committed
+  `a6e042c`) as the client flow `EventRecord::split_series` (see the
+  `split_series` flow in section 2).
 - **"This and following" on the first occurrence.** The mockup note suggests
   hiding it there, as Google does (UI: see 16). `split_series` from the first
-  date would leave an old series that ends before it starts.
+  date would leave an old series that ends before it starts. Built that way:
+  the option is hidden on the first occurrence, and if called there anyway,
+  `split_series` changes or deletes the whole series.
 - **"Google behaves the same way"** (detaching an occurrence when inviting
   someone to it, in `Exception`). Google's API guide suggests it keeps such an
   occurrence as an exception of the series. Check or reword.
@@ -1901,11 +2138,12 @@ end of this section). The open questions in sections 2 and 4 still stand.
 - **Proposals for all-day events.** Google doesn't allow them; the spec does.
   Keep? (UI: see 28)
 - **Removing an unwanted invite.** Invites from non-contacts are dropped
-  silently (built in 6b, see "Inviting people" point 3). A hide list
-  (`HideEvent`, `HideSender`) exists in `Settings` but has no screen. No
-  block-sender screen in 1.0 (6c, D8). `HideEvent` is keyed by the instance id,
-  which changes on every re-key, so a hidden event would come back after a
-  re-key.
+  silently (built in 6b, see "Inviting people" point 3). The hide list
+  (`HideEvent`, `HideSender`) in `Settings` got its screens in the cleanup
+  pass (committed `a6e042c`): Hide event, Block sender, Block on a Shared with
+  me page, and People > Hidden & blocked (see "Inviting people" screens).
+  `HideEvent` is keyed by the instance id,
+  which changes on every re-key, so a hidden event comes back after a re-key.
 - **Declined events.** Decided and built in 6c (D3): Decline is stored as
   `Response::Declined`, the event leaves the month and Day lists, stays under
   Answered in Invites, and the answer can be changed later.
@@ -1939,10 +2177,12 @@ end of this section). The open questions in sections 2 and 4 still stand.
 - **Q-I.** An Owner always sees an event in My calendar; to create for someone,
   add them as an Owner default. Built in 6d.
 - **Q-J.** The Shared with me role is the user's role on that owner's newest
-  event. Built in 6d as the event that starts latest, since events store no
-  creation time.
+  event. Built in 6d as the event that starts latest, since events stored no
+  creation time; since 6e (`created`) it's the newest created.
 - **Q-K.** 1.0 removes from People for new events only; a bulk "Stop sharing
-  past events" is required before any public release.
+  past events" is required before any public release. Built in 7a as Stop
+  sharing; since the People simplification (`010043d`), Remove and Change role
+  → Availability do it for upcoming events.
 - **Q-L.** An Editor can't remove their own row. Built in 6d.
 - **Q-M.** Nicknames are keyed by `Name` and kept after removal from People.
 - **Q-N.** No bump through 6d; one `CoconutEventV7` bump at the start of 6e;
@@ -1954,7 +2194,7 @@ end of this section). The open questions in sections 2 and 4 still stand.
   - **`Timing` layout exposure.** `MeetingRequest` stores a `Timing`. If the
     6e `CoconutEventV7` bump changes `Timing`'s layout, `MeetingRequest` needs
     `CoconutRequestV8` at the same time, or old request instances fail to
-    decode at launch.
+    decode at launch. Settled: the 6e bump left `Timing` unchanged.
   - **Reconciler in a page build.** It runs only when the Home root builds.
     If chk rebuilds a hidden root tab only when it's shown again, Busy updates
     wait until Home is visible. **Cross-device ping-pong:** two devices of
@@ -1970,8 +2210,10 @@ end of this section). The open questions in sections 2 and 4 still stand.
     shared with the Owner and readable by both. They're hidden from the
     Owner's views, but a removed person can't withdraw them, and a modified
     client could keep creating new ones (hidden, but stored; no rate limit).
-  - **Stop sharing and removed people.** Stop sharing is on the person page,
-    so it can't reach someone already removed from People.
+  - **Stop sharing and removed people.** The separate Stop sharing action is
+    gone (People simplification, `010043d`), but Remove and Change role →
+    Availability are on the person page too, so someone already removed from
+    People still can't be reached, and stays on upcoming events they were on.
   - **chk's 4-watch limit.** chk's tuple `Watcher` goes up to 4, and Home,
     Day, People and Invites now use all 4, so a new list on those pages needs
     another way to read it.
