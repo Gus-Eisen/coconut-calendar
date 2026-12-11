@@ -260,8 +260,8 @@ form:
 
 | Form | Steps |
 |------|-------|
-| Repeating | Event Title, Category, Date, Start Time, End Time, Repeats, Every, Until, Times, Location, Info, Link |
-| Repeating All-Day | Event Title, Category, First Day, Last Day, Repeats, Every, Until, Times, Location, Info, Link |
+| Repeating | Event Title, Category, Date, Start Time, End Time, Repeats, How Many Times?, Location, Info, Link |
+| Repeating All-Day | Event Title, Category, First Day, Last Day, Repeats, How Many Times?, Location, Info, Link |
 
 - **Repeats** is one single-select radio list (UI: see 14, 14b), replacing the
   old Frequency and Repeat Days steps:
@@ -280,19 +280,25 @@ form:
   the review does. *Every day* is stored as `Daily`, never as a 7-day weekly
   set. chk's radio list is single-select, so custom day sets (Monday and
   Wednesday only) wait for chk multi-select.
-- **Every** is a number: every N days, weeks, months or years (weekday and
-  weekend sets: every N weeks), 1 to 99. Blank means 1.
-- **Until** is a `DD-MM` date read with `Event::date_from` from the start date,
-  so it's on or after the start and at most a year later. Until on the start
-  date means one occurrence. Blank means no end date.
-- **Times** is a number, 1 to 999: how many times in total. Blank means no
-  limit. With Until also set, the error is "Use Until or Times, not both." Both
-  blank means it never ends. Cancelled and moved occurrences (3b) still
-  count, at their original dates.
-- Every, Until and Times use chk's number and date keypads, which show fixed
-  hints ("Enter number", "Enter date") and start at "0" for a number. "0"
-  counts as blank. What blank means shows on the review instead (Ends:
-  "Never").
+- **How Many Times?** (2026-12-10) is a number, 0 to 999: how many times in
+  total. Blank or 0 means no end; anything else shows "Must be 1 to 999."
+  Cancelled, detached and moved occurrences (3b, 6d) still count, at their
+  original dates. Its hint under the keypad is "How many times should this
+  repeat? Leave at 0 for no end." It replaces chk's fixed "Enter number"
+  because the validator returns `FormValidState::ValidWithData(hint)` (found
+  in pelican's `_NumericalInput::error`; not documented). The number keypad
+  shows "0" until something is typed.
+- **No How Often? or Repeat Until step (2026-12-10).** The form had Every
+  (interval) and Until steps, briefly retitled "How Often?" and "Repeat
+  Until". Both were dropped, because Repeats already says how often and an end
+  date is hard to pick on the spot. The form always stores `interval: 1` and
+  `until: None`. `Recurrence::from_states(states, start)` reads the two steps
+  as `[Enumerator, Number]`, and `Event::from_states` splits them off with
+  `[timing @ .., Enumerator, _]`.
+- Older events keep an `interval` above 1 or an `until` date: they still pass
+  `is_valid`, still show it (for example "Every 2 weeks", "Ends: On 30 Jun
+  2027"), and still stop on the until date. Saving Change repeat on such an
+  event replaces the rule with interval 1 and no until date.
 - End Time uses the overnight rule; there's no End Date step. Last Day uses
   the 28-day rule, and every occurrence lasts the same number of days.
 - The review adds **Repeats** (how often: "Daily", "Weekly", "Every 2 weeks",
@@ -307,10 +313,9 @@ form:
   occurrence.
 
 **Changing how it repeats** (`set_recurrence`, UI: see 15) is a flow of
-Repeats (with an eighth option, **Doesn't repeat**, last), Every, Until and
-Times, then a "Change Repeat Review" with Current and New tables of the rows
-above. Until is read from the later of the event's start date and `Timing::today()`.
-Continue sends `set_recurrence` unless the rule is unchanged (compared without
+Repeats (with an eighth option, **Doesn't repeat**, last) and How Many
+Times?, the same steps as the new-event form, then a "Change Repeat Review"
+with Current and New tables of the rows above. Continue sends `set_recurrence` unless the rule is unchanged (compared without
 exceptions, since the form's rule never has any), and returns to the detail
 page. As with changing the time, the current value can only appear on the
 review page. Change repeat always changes the whole series, with no Which
@@ -331,6 +336,7 @@ it stays part of the same event: same attendees, same AIR instance.
 pub enum Exception {
     Cancelled,
     Changed(Override),
+    Detached { by: EventId },  // appended in step 6d: the occurrence moved to its own event, `by`
 }
 
 /// What's different about one occurrence. `None` means "same as the series".
@@ -351,27 +357,51 @@ pub struct Override {
   Category and privacy stay series-only because privacy decides who can see
   an event (step 7), and a per-occurrence privacy would make one event half
   visible. So Change category and Change privacy have no Which Events? step.
-- **Inviting someone to one occurrence (step 6d, decided 2026-12-10, not
-  built):** the occurrence is *detached*. The sender first creates and shares a
-  standalone event (no `recurrence`) with the same details: the series' fields
-  with the occurrence's `Override` applied, the series' role list, and the
-  attendees' answers for that occurrence (they become the new event's
-  whole-event answers). The new person is added to it. Only then does the
-  sender send `CancelOccurrence { date }` to the series. The two instances
-  can't be changed in one message, so if the cancel never arrives the
-  occurrence is shown twice, never zero times. The series also records
-  `Exception::Detached { by: EventId }`, a variant appended to `Exception` (no
-  version bump), so the old page can say "moved to its own event"; in every
-  other way it behaves like `Cancelled`. An open time proposal for that
-  occurrence moves to the standalone event as a whole-event proposal
-  (`occurrence: None`), with its approvals kept. Because the new event has its
-  own AIR instance, the new person only ever holds the key to that one event.
-  A detached event no longer follows later changes to the series (for example
-  a rename). Google behaves the same way. Detaching needs `Delete` and
-  `Attendee` on the series, so only an Owner or Editor can do it. Still to
-  settle in 6d: how the new event's id reaches the series for `Detached`
-  (`CancelOccurrence { date }` has no field for it; an extra appended message
-  would need no version bump).
+- **Inviting someone to one occurrence (step 6d, built 2026-12-10, committed
+  `766d84f`; hand tests deferred):** the occurrence is *detached*.
+  `EventRecord::detach_occurrence(ctx, series, date, invitees)` first creates
+  and shares a standalone event (no `recurrence`) with the same details: the
+  occurrence's effective values (`event.effective(date)`: the series' fields
+  with its `Override` applied) and the series' role list as it is. Each new
+  invitee is added as a pending Viewer (`calendar: false`). The new event is
+  opened as its own instance, not as a re-key (`replaces: None`, so it can't
+  hide the series). Only then does the sender send the appended message
+  `EventMessage::DetachOccurrence { date, by }` to the series, where `by` is
+  the new event's `EventId`. The two instances can't be changed in one
+  message, so if the second message never arrives the occurrence is shown
+  twice, never zero times, unless the contacts filter hides the new event
+  (see the contacts filter under "Inviting people").
+  - The series stores `Exception::Detached { by }`, a variant appended to
+    `Exception` (no version bump). `Detached` is handled like `Cancelled`
+    everywhere the day is worked out: the occurrence doesn't show, and it
+    can't be changed or restored. The first detach wins, and `CancelOccurrence`
+    leaves a `Detached` alone. A re-key keeps `Detached` exceptions.
+    `DetachOccurrence` is ignored unless the rule picks `date` and the day
+    isn't already `Cancelled` or `Detached`; it replaces a `Changed`.
+  - The old occurrence's page says "This occurrence moved to its own event."
+    with no actions, in the same layout as "This occurrence was cancelled."
+  - **Which Events?** On a repeating, non-private event, Attendees > Invite
+    people first opens the Which Events? step (This occurrence / Whole
+    series) if the user has `Delete` and `Attendee` on the event and the
+    occurrence on that date still exists. This occurrence opens the same
+    invite picker, which calls `detach_occurrence` on submit; Whole series
+    opens the existing form. Otherwise Invite people works as before.
+  - If no picked person is new to the event (an empty pick, or only people
+    already on it), `detach_occurrence` returns `None` and sends nothing, so an
+    empty submit can't split off the day for no reason.
+  - The new event's "Created by" is whoever detached it (`init` stores the
+    signer). Its Owners are the series' Owners.
+  - Because the new event has its own AIR instance, the new person only ever
+    holds the key to that one event. A detached event no longer follows later
+    changes to the series (for example a rename). Google behaves the same way.
+    Detaching needs `Delete` and `Attendee` on the series, so only an Owner or
+    Editor can do it.
+  - Left for 6e: an open time proposal for that occurrence is meant to move
+    to the standalone event as a whole-event proposal (`occurrence: None`),
+    with its approvals kept, and the attendees' per-occurrence answers are
+    meant to become its whole-event answers. Nothing creates proposals or
+    per-occurrence answers before 6e, and `init` clears `time_proposals` on
+    every new event, so neither is moved yet.
 - **Cancelling is permanent.** A cancelled occurrence can't be restored or
   changed. `restore_occurrence` and `change_occurrence` do nothing on it.
 - **`Option<Option<String>>`** is needed for the optional fields because there
@@ -451,7 +481,8 @@ the series' time for that date, and a **Restore** action after the edit
 actions. Restore sends `restore_occurrence` at once; it isn't permanent, so the
 occurrence can be changed again (UI: see 17). If the occurrence is cancelled
 while its page is open (from another device), the page says "This occurrence
-was cancelled." with no actions.
+was cancelled." with no actions. A detached occurrence's page says "This
+occurrence moved to its own event." with no actions (step 6d).
 
 #### `Category`
 
@@ -582,9 +613,9 @@ its own form, one field per page (UI: see 03 and 04):
 
 From a Day view, Date / First Day is skipped and the start is that day (the
 full `NaiveDate`, year included, never re-parsed from `DD-MM`, so a day in
-the 13th month keeps its year). Last Day, Start Time, End Time, Until and the
-repeat steps stay. The counts are Regular 7, All-day 6, Repeating 11,
-Repeating all-day 10. From the month they stay 8, 7, 12 and 11.
+the 13th month keeps its year). Last Day, Start Time, End Time and the
+repeat steps stay. The counts are Regular 7, All-day 6, Repeating 9,
+Repeating all-day 8. From the month they stay 8, 7, 10 and 9.
 
 - Dates are `DD-MM` (`Event::date`) on the number keypad. Start Time and
   End Time are text steps (`FormItem::text`, placeholder "9:30 AM"): chk's
@@ -723,7 +754,8 @@ instance, shared with everyone on its role list who may see it.
   `SetPrivate`, `SetRecurrence`, `CancelOccurrence { date }`,
   `ChangeOccurrence { date, changes }`, `RestoreOccurrence { date }`,
   `AddAttendee { name, role }`, `SetAttendeeRole { name, role }`,
-  `RemoveAttendee { name }`, `Respond { response }`, `MarkReplaced { by }`.
+  `RemoveAttendee { name }`, `Respond { response }`, `MarkReplaced { by }`,
+  `DetachOccurrence { date, by }` (appended in 6d).
   Planned appends for 6e: `RespondOccurrence { date, response }`,
   `ProposeTime` and `AnswerProposal`.
 - `apply` looks up the sender's role on the list and ignores the message
@@ -811,7 +843,7 @@ which is fine because exceptions are few.
 | -------- | -------- | -------------- |
 | `ChangeOccurrence { date, changes }` | The action for each field it changes (e.g. `Time` for `timing`) | Sets the exception for the occurrence on its original date `date`. Replaces any earlier changes to that occurrence. Does nothing if the occurrence is cancelled. |
 | `RestoreOccurrence { date }` | The actions for the fields it had changed | Removes a `Changed` exception, so the occurrence goes back to matching the series. Does nothing if the occurrence is cancelled. |
-| `DetachOccurrence` (a client flow, not one message) | `Delete` and `Attendee` on the series | Planned for step 6d; not built yet. Turns one occurrence into a standalone event (see "Inviting someone to one occurrence" in section 1): create and share the new event, then send `CancelOccurrence { date }` to the series. With per-event instances the two can't be one message, so a failure shows the occurrence twice, never zero times. |
+| `EventMessage::DetachOccurrence { date, by }` (sent by the client flow `EventRecord::detach_occurrence`) | `Delete` and `Attendee` on the series | Built in step 6d. Turns one occurrence into a standalone event (see "Inviting someone to one occurrence" in section 1): `detach_occurrence` creates and shares the new event first, then sends `DetachOccurrence { date, by }` to the series, which stores `Exception::Detached { by }` on `date`. With per-event instances the two can't be one message, so a lost second message shows the occurrence twice, never zero times (unless the contacts filter hides the new event; see "Inviting people"). |
 | `SplitSeries { id, from, new_id, changes }` | `Recurrence`, `Create`, and the action for each field it changes | Planned for after the first pass; not built. "This and following events". |
 
 `split_series` must be one message. As two messages (change `until`, then
@@ -897,10 +929,12 @@ In `apply`:
   before the start), it ignores the whole message, so Change time's Date step
   checks this too ("Must be on or before the repeat ends."). Otherwise it
   drops the exceptions whose original date the moved rule no longer picks.
-- `CancelOccurrence`, `ChangeOccurrence` and `RestoreOccurrence` are ignored
-  unless the event exists, isn't deleted, repeats, and its rule picks `date`
-  (with `until` or `count`, ignoring exceptions). So an exception can never be
-  stored for a date that isn't in the series.
+- `CancelOccurrence`, `ChangeOccurrence`, `RestoreOccurrence` and
+  `DetachOccurrence` (6d) are ignored unless the event exists, isn't deleted,
+  repeats, and its rule picks `date` (with `until` or `count`, ignoring
+  exceptions). So an exception can never be stored for a date that isn't in
+  the series. `DetachOccurrence` is also ignored on a day that is already
+  `Cancelled` or `Detached`.
 - `ChangeOccurrence` is also ignored if the occurrence is cancelled, `title`
   is set but blank, `timing` is set but not valid, `responses` isn't empty
   (answers go through `RespondOccurrence`, step 6e), or nothing is left to change after cleaning. Cleaning trims
@@ -999,8 +1033,11 @@ their AIR `Name`.
    otherwise it is ignored and the old event stays. If the old instance isn't
    held (someone invited after the re-key), the new one shows as an event of
    its own. Only an Owner or Editor may remove people, and an Owner can't be
-   removed. An Editor can't remove their own row (decided 2026-12-10, not
-   built): leaving an event means hiding the layer or declining it, because a
+   removed. An Editor can't remove their own row (decided 2026-12-10, built in
+   6d): `remove_attendee` returns for the user's own name, `apply` ignores
+   `RemoveAttendee` when the name is the signer, and your own row in Attendees
+   gets no remove confirmation. Leaving an event means hiding the layer or
+   declining it, because a
    self-removal by re-key would leave the Editor holding the new instance's key
    with no role.
 
@@ -1009,6 +1046,19 @@ time) can leave the event shown twice, because each makes its own replacement.
 The fix, for later, is to prefer the replacement that matches the old event's
 `replaced_by`. (A related re-key issue, for `Settings.hidden_events`, is in
 section 6.)
+
+Contacts filter (built 2026-12-10, `ba4fa09`): `Agenda::new` shows a
+received event if the signer of its init (`created_on`) is this user or a
+contact, or if the signer is on the role list of a held event that is itself
+trusted that way and has exactly the same Owners. Deleted and replaced held
+events still vouch. Trust does not chain: an event shown only by the second
+rule vouches for no one. This covers a detach or re-key by an Editor the
+viewer has no contact for. Known gaps: a member removed by a re-key is still
+listed on the old replaced event and keeps vouching under those Owners; a
+brand-new invitee to a detached occurrence who lacks the Editor as a contact
+won't see it; an Editor added only after a re-key who then re-keys or detaches
+can still make that day show zero times for a viewer without them as a
+contact. Hand testing waits until after step 7.
 
 Screens (step 6):
 
@@ -1122,23 +1172,39 @@ Screens (step 5, updated in 6a and 6b):
   and change events. Doesn't see private events."; Owner "Full control; sees
   private events." Events that already exist aren't shared with the new person.
 - **Person detail** (UI: see 22): their default role (the table row is "Their
-  role"; on a Shared with me person it is "Your role"), what it sees and what
-  they can do, with Rename, Change role and Remove. Under the table an
+  role"; on a Shared with me calendar's page it is "Role on their events",
+  renamed 2026-12-10 because the role is worked out from the events they've
+  shared), what it sees and what they can do. That page's help text under
+  the AirName reads "Turn it on to see their events in your calendar. Your role
+  comes from the events they've shared with you." (2026-12-10). The page also
+  has Rename, Change role and Remove. Under the table an
   **AirName** block shows the person's full `Name` string, wrapped, with a Copy
   button, for people in People and under Shared with me (6c). Remove asks for
   confirmation (Remove / Cancel) and says "They'll stop getting new events.
   Events they already have stay shared." chk's role list always starts on the
   first option, so Change role puts the current role first and marks it, rather
-  than leaving Availability selected by default.
+  than leaving Availability selected by default. The person page's "Can" row
+  (`Role::abilities`) was shortened on 2026-12-10 so it fits on the iPhone
+  without "…": Availability "Propose meetings" and Editor "Add and edit
+  events" (Viewer "Nothing; view only" and Owner "Everything" unchanged). The
+  longer role-list descriptions in Add Person and Change role are unchanged.
 - **Share my AirName:** the People header has a QR icon that shows the user's
   own `Name` as a QR code ("My AirName", "Scan to add me on Coconut."), so
   another person can scan it from Add Person's New contact. (Built in step
   6a.)
 - **Shared with me** (see "Calendar layers") lists the calendars others share
   with this user. A row's subtitle says what the user can do there and whether
-  it is shown, for example "You can edit their calendar · Hidden" (6c). The
-  role is the user's role on that owner's newest event (decided 2026-12-10;
-  built today as the most powerful role on any of that owner's events).
+  it is shown, for example "You can edit their calendar · Hidden" (6c).
+  Deferred to step 7: these subtitles (`Role::on_theirs`) come from the same
+  event-derived role as "Role on their events", so they can mislead the same
+  way, for example "You can see their calendar" when the owner has set the
+  user to Availability. The role shown is the user's role on that owner's
+  newest event (decided 2026-12-10), built in 6d as the role on the event that
+  **starts** latest, because events store no creation time and `EventId` is random: `Agenda::new` sorts each
+  owner's layer events by (owner, start, id), where start is
+  `Timing::starts(Tz::UTC)`, and a tie goes to the larger `EventId`. Whether
+  the 6e bump should add a creation time so "newest" can mean newest created
+  is open.
 - Availability members: no events are shared with them until step 7 (then they
   get the Owner's Busy instance, see Visibility); the person page says
   "Availability sharing comes in a later step; no events are shared with them
@@ -1246,8 +1312,9 @@ not on). `None` means **My calendar**.
 
 - My calendar holds this user's own events and one-off invites.
 - A layer starts **hidden**. People > Shared with me lists each layer with the
-  user's role on that owner's newest event (decided 2026-12-10; built today as
-  the most powerful role on any of that owner's events, which goes stale
+  user's role on that owner's event that starts latest (decided 2026-12-10
+  as "newest"; built in 6d, because events store no creation time; it replaced
+  the most powerful role on any of that owner's events, which went stale
   because roles are per event) and a Show/Hide action
   (`ShowCalendar`/`HideCalendar`, stored in `Settings.shown_calendars`). Shown
   layers are merged into the Home month and Day lists; a layer event's Day row
@@ -1258,8 +1325,8 @@ not on). `None` means **My calendar**.
 - Layers are keyed by the Owner, not by role or by event.
 - Layer events are not invitations: they never appear in Invites and can't be
   answered (6c, D9).
-- **An Owner always sees an event in My calendar** (decided 2026-12-10, not
-  built): `layer()` returns `None` if the user holds an Owner entry on the
+- **An Owner always sees an event in My calendar** (decided 2026-12-10, built
+  in 6d): `layer()` returns `None` if the user holds an Owner entry on the
   event. So to create an event for someone, for example an agent creating one
   for its user, add them as an Owner default: the event lands in their My
   calendar, not in the creator's hidden layer.
@@ -1322,7 +1389,7 @@ Four-role permissions (Gus, 2026-11-24; `ProposeTime` for Viewer added 2026-12-1
 | Action | Changes the field |
 | -------- | ------------------- |
 | `Create` | Adds a new event. Checked by nobody: everyone creates in their own calendar. To create for someone, add them as an Owner default (see "Calendar layers"). |
-| `Delete` | `deleted` (the whole event), or a `Cancelled` exception (one occurrence) |
+| `Delete` | `deleted` (the whole event), a `Cancelled` exception (one occurrence), or with `Attendee` a `Detached` one (6d) |
 | `Title` | `title` |
 | `Time` | `timing`, directly, without a proposal. Includes switching between all-day and set times. |
 | `Info` | `info` |
@@ -1348,7 +1415,7 @@ creates events in their own calendar. `Members` is the action for
 event (before, it needed `Attendee`, which Editors hold). `AddAttendee`,
 `RemoveAttendee` and `MarkReplaced` need `Attendee`; no message can add,
 remove or demote an Owner. An Editor can't remove their own row (decided
-2026-12-10, not built). `Respond` needs only a place on the list. Whether
+2026-12-10, built in 6d). `Respond` needs only a place on the list. Whether
 events need a role-change screen is open: no screen sends `SetAttendeeRole`
 yet (see section 6).
 
@@ -1507,14 +1574,19 @@ Done:
    direction words; "Their role" and "Your role" on the person page;
    `SetAttendeeRole` needs `Members` (Owner only). (UI: see 26, 27)
 
+6d. `DetachOccurrence`: invite someone to one occurrence (committed `766d84f`,
+   2026-12-10; Gus chose to skip the remaining hand tests): the standalone
+   event is created first, then `DetachOccurrence { date, by }` marks the date
+   on the series as `Exception::Detached { by }`. It also carried three small
+   behavior fixes: an Owner always sees an event in My calendar (Q-I), the
+   Shared with me label is the role on that owner's event that starts latest
+   (Q-J), and an Editor can't remove their own row (Q-L). Also in the commit:
+   the new-event and Change repeat flows drop How Often? and Repeat Until and
+   keep Repeats and How Many Times?, and the role wording changes. No version
+   bump.
+
 Left:
 
-6d. `DetachOccurrence`: invite someone to one occurrence (decided 2026-12-10:
-   create the standalone event first, then cancel the date on the series;
-   `Exception::Detached` appended). It also carries three small behavior fixes
-   decided the same day: an Owner always sees an event in My calendar, the
-   Shared with me label is the role on that owner's newest event, and an Editor
-   can't remove their own row. No version bump.
 6e. The one `CoconutEventV7` bump, at the start: the per-occurrence answers map
    on `Event` (any other event layout change goes into it). Then
    `RespondOccurrence`, invitee time proposals (Viewers included) and Proposal
@@ -1697,23 +1769,32 @@ end of this section). The open questions in sections 2 and 4 still stand.
 - **Q-D.** Viewers may propose a time.
 - **Q-E.** Per-occurrence answers in a separate map on `Event` (one
   `CoconutEventV7` bump at 6e).
-- **Q-F.** `DetachOccurrence` creates the standalone event first, then cancels
-  the date on the series; `Exception::Detached` is appended.
+- **Q-F.** `DetachOccurrence` creates the standalone event first, then marks
+  the date on the series with the appended `DetachOccurrence { date, by }`
+  (`Exception::Detached { by }`). Built in 6d.
 - **Q-G.** Busy includes private events (times only).
 - **Q-H.** Private hides an event only from layer entries; invited attendees
   are allowed.
 - **Q-I.** An Owner always sees an event in My calendar; to create for someone,
-  add them as an Owner default.
+  add them as an Owner default. Built in 6d.
 - **Q-J.** The Shared with me role is the user's role on that owner's newest
-  event.
+  event. Built in 6d as the event that starts latest, since events store no
+  creation time.
 - **Q-K.** 1.0 removes from People for new events only; a bulk "Stop sharing
   past events" is required before any public release.
-- **Q-L.** An Editor can't remove their own row.
+- **Q-L.** An Editor can't remove their own row. Built in 6d.
 - **Q-M.** Nicknames are keyed by `Name` and kept after removal from People.
 - **Q-N.** No bump through 6d; one `CoconutEventV7` bump at the start of 6e;
   step 7 adds a new Busy contract id.
 
 **Still open**
+
+- **Contacts filter gaps.** The fix is built (`ba4fa09`); three known gaps
+  remain, listed under "Inviting people" in section 2. Testing waits until
+  after step 7.
+- **prism2 version in the 6d brief.** The 6d brief named prism2 3.0.4, but
+  CLAUDE.md pins prism2 3.1.0, and the committed `Cargo.lock` at `766d84f`
+  (and now) has prism2 3.1.0. Only the brief was wrong; nothing was affected.
 
 - **A role-change screen.** Whether events need one. No screen sends
   `SetAttendeeRole`, and since 6c only Owners may change roles.
