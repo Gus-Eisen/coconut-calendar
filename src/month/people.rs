@@ -8,7 +8,7 @@ use ramp::prism::air::{Instance, Name};
 
 use std::collections::BTreeMap;
 
-use crate::{Agenda, Busy, EventRecord, MeetingRequest, Role, Settings, SettingsMessage};
+use crate::{Agenda, Busy, EventRecord, MeetingRequest, Role, Settings, SettingsMessage, Timing};
 
 use super::{DayScreen, EventScreen};
 use super::request::RequestScreen;
@@ -17,7 +17,8 @@ use super::request::RequestScreen;
 /// creates, with their role. Removing someone, or changing them to Availability, takes them off
 /// this user's upcoming events; other changes leave events already made alone. They're this
 /// user's own settings, so Add Person, Rename, Change role and Remove always show. Below them,
-/// "Shared with me" lists the calendars others share with this user, each shown or hidden.
+/// "Shared with me" lists the calendars others share with this user, each shown or hidden, and
+/// last, while anything is hidden or blocked, a Hidden & blocked row opens that list.
 pub struct PeopleScreen;
 impl PeopleScreen {
     /// This user comes first, marked "created this calendar", with no detail page: there's
@@ -63,6 +64,26 @@ impl PeopleScreen {
                     let flow = Self::shared(settings.clone(), owner, role);
                     ListItem::avatar(avatar, &username, &subtitle, None, Some(flow))
                 }).collect::<Vec<_>>();
+                // One row, only while something is hidden or blocked.
+                let counts = {
+                    let state = settings.pending();
+                    [
+                        (state.hidden_events().len(), "event", "events", "hidden"),
+                        (state.hidden_senders().len(), "person", "people", "blocked"),
+                    ]
+                };
+                let counts = counts.into_iter().filter(|(count, ..)| *count > 0)
+                    .map(|(count, one, many, what)| match count {
+                        1 => format!("1 {one} {what}"),
+                        count => format!("{count} {many} {what}"),
+                    })
+                    .collect::<Vec<_>>();
+                let hidden = (!counts.is_empty()).then(|| {
+                    let flow = Self::hidden(settings.clone());
+                    let subtitle = counts.join(" · ");
+                    let row = ListItem::plain("Hidden & blocked", &subtitle, None, Some(flow));
+                    Display::list(None, vec![row], None)
+                });
                 let add = move |ctx: &mut Context, theme: &Theme| {
                     Flow::from_form(Self::add(ctx, theme, settings.clone()))
                 };
@@ -79,6 +100,7 @@ impl PeopleScreen {
                 if !shared.is_empty() {
                     lists.push(Display::list(Some("Shared with me"), shared, None));
                 }
+                lists.extend(hidden);
                 PageType::root("People", vec![], lists, header, add, None)
             },
         ))
@@ -162,7 +184,7 @@ impl PeopleScreen {
     /// One calendar shared with this user: their `role` on it, whether its events show in the
     /// month and day lists, and the owner's AIR name. It starts hidden. With Availability, what
     /// shows is the owner's busy times, and this user can propose a meeting to them
-    /// (`RequestScreen::form`) and sees their requests to them.
+    /// (`RequestScreen::form`) and sees their requests to them. Block asks first (`block`).
     fn shared(settings: Instance<Settings>, owner: Name, role: Role) -> Flow {
         let watch =
             (Watch::contract(settings), Watch::list::<Profile>(), Watch::list::<MeetingRequest>());
@@ -185,7 +207,14 @@ impl PeopleScreen {
                 let toggle = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
                     toggling.send(message.clone());
                 });
-                let toggle = vec![ActionItem::new(toggle, label, icon)];
+                let blocking = settings.clone();
+                let block = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                    Self::block(ctx, blocking.clone(), owner).build(ctx, theme)(ctx, theme)
+                });
+                let actions = vec![
+                    ActionItem::new(toggle, label, icon),
+                    ActionItem::new(block, "Block", Icons::Block),
+                ];
                 let instructions = match (role, shown) {
                     (Role::Availability, true) => {
                         "Turn it off to hide when they're busy from your calendar."
@@ -203,7 +232,7 @@ impl PeopleScreen {
                     availability.then(|| RequestScreen::sent(ctx, theme, &requests, owner)).flatten();
                 let items = [
                     Some(Display::avatar(avatar, AvatarPurpose::None)),
-                    Some(Display::table("Calendar", rows, Some(toggle))), sent,
+                    Some(Display::table("Calendar", rows, Some(actions))), sent,
                     Some(Self::air_name(owner)),
                     Some(Display::instructions(instructions)),
                 ];
@@ -220,6 +249,87 @@ impl PeopleScreen {
                     false => Bumper::None,
                 };
                 PageType::display(&username, items, None, bumper, Offset::Start)
+            },
+        )])
+    }
+
+    /// Asks first. Block adds `name` to this user's hide list (`Settings::hidden`): the events
+    /// they made, their meeting requests and their busy times are hidden. Then it closes this
+    /// page and the one under it (their Shared with me page, or an event's detail page). Cancel
+    /// closes only this page. Hidden & blocked lists them, to unblock them.
+    pub fn block(ctx: &mut Context, mut settings: Instance<Settings>, name: Name) -> Flow {
+        let (avatar, username) = Self::person(ctx, &settings, name);
+        let block = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+            settings.send(SettingsMessage::HideSender { name });
+            EventScreen::back_by(2).run(ctx, theme);
+        });
+        let items = vec![
+            Display::avatar(avatar, AvatarPurpose::None),
+            Display::confirmation_message(&format!("Block {username}?")),
+            Display::instructions(
+                "All events and meeting requests from them will be hidden, and so will their \
+                 busy times. You can unblock them in People, under Hidden & blocked.",
+            ),
+        ];
+        let bumper = Bumper::double("Block", block, "Cancel", Action::None);
+        let page = PageType::display("Block", items, None, bumper, Offset::Center);
+        Flow::new(vec![Page::Static(Box::new(page))])
+    }
+
+    /// Hidden & blocked, opened from People: the events this user hid, each with its title and
+    /// time if it's still held here (else a short form of its id), and the people they blocked,
+    /// each with Unhide or Unblock. It lists only what's still hidden.
+    fn hidden(settings: Instance<Settings>) -> Flow {
+        let watch =
+            (Watch::contract(settings), Watch::list::<EventRecord>(), Watch::list::<Profile>());
+        Flow::new(vec![Page::watching(
+            watch,
+            move |ctx: &mut Context, theme: &Theme, (settings, records, _)| {
+                let (events, senders) = {
+                    let state = settings.pending();
+                    (state.hidden_events().clone(), state.hidden_senders().clone())
+                };
+                let (width, zone) = (ctx.window.area().size.0, Timing::device_zone());
+                let fit = |value: &str| DayScreen::fit_label(theme, width, value, true);
+                let events = events.into_iter().map(|instance| {
+                    let event = records.iter().find(|record| record.id() == instance)
+                        .and_then(|record| record.pending().event().cloned());
+                    let rows = match event {
+                        Some(event) => vec![
+                            TableItem::new("Title", &fit(event.title())),
+                            TableItem::new("Time", &fit(&EventScreen::when(event.timing(), zone))),
+                        ],
+                        None => {
+                            let id = instance.to_string().chars().take(8).collect::<String>();
+                            vec![TableItem::new("Event", &format!("{id}…"))]
+                        }
+                    };
+                    let mut unhiding = settings.clone();
+                    let unhide = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
+                        unhiding.send(SettingsMessage::UnhideEvent { instance });
+                    });
+                    let unhide = vec![ActionItem::new(unhide, "Unhide", Icons::Check)];
+                    Display::table("Hidden event", rows, Some(unhide))
+                }).collect::<Vec<_>>();
+                let senders = senders.into_iter().map(|name| {
+                    let username = Self::person(ctx, &settings, name).1;
+                    let rows = vec![TableItem::new("Person", &fit(&username))];
+                    let mut unblocking = settings.clone();
+                    let unblock = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
+                        unblocking.send(SettingsMessage::UnhideSender { name });
+                    });
+                    let unblock = vec![ActionItem::new(unblock, "Unblock", Icons::Unblock)];
+                    Display::table("Blocked", rows, Some(unblock))
+                }).collect::<Vec<_>>();
+                let mut items = [events, senders].into_iter().flatten().collect::<Vec<_>>();
+                let offset = match items.is_empty() {
+                    true => {
+                        items.push(Display::instructions("Nothing is hidden or blocked."));
+                        Offset::Center
+                    }
+                    false => Offset::Start,
+                };
+                PageType::display("Hidden & blocked", items, None, Bumper::None, offset)
             },
         )])
     }

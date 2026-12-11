@@ -497,6 +497,30 @@ impl Event {
         Some(event)
     }
 
+    /// "This and following events" from the occurrence whose original date is `from`: the rule
+    /// that ends this series the day before, and the rest as a series of its own starting on
+    /// `from` at the series' time. It keeps the role list and everyone's answers to the whole
+    /// event, and takes the exceptions, single answers and proposals for occurrences on or after
+    /// `from`; proposals for the whole series aren't carried over. `None` if `from` isn't an
+    /// occurrence after the first, or the rule can't start on it (a last weekday of the month
+    /// that falls in the fourth week).
+    pub fn split(&self, from: NaiveDate) -> Option<(Recurrence, Event)> {
+        let (head, tail) = self.recurrence.as_ref()?.split(self.timing.start_date(), from)?;
+        let timing = self.timing.moved_to(from)?;
+        if !tail.is_valid(&timing) { return None; }
+        let event = Event {
+            timing,
+            recurrence: Some(tail),
+            time_proposals: self.time_proposals.iter()
+                .filter(|proposal| proposal.occurrence.is_some_and(|date| date >= from))
+                .cloned().collect(),
+            occurrence_responses: self.occurrence_responses.range(from..)
+                .map(|(date, answers)| (*date, answers.clone())).collect(),
+            ..self.clone()
+        };
+        Some((head, event))
+    }
+
     /// How many single changes `apply` would drop if the series became `timing` with the
     /// rule `recurrence`: those whose original date the new rule no longer picks. `None` for
     /// `recurrence` means it stops repeating, which drops them all.

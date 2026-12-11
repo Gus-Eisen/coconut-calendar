@@ -7,7 +7,8 @@ use chrono_tz::Tz;
 use ramp::prism::air::Instance;
 
 use crate::{
-    Category, Event, EventMessage, EventRecord, Exception, Override, Response, Settings, Timing,
+    Category, Event, EventMessage, EventRecord, Exception, Override, Response, Settings,
+    SettingsMessage, Timing,
 };
 
 use super::{DayScreen, PeopleScreen};
@@ -15,11 +16,13 @@ use super::attendees::AttendeesScreen;
 use super::proposal::ProposalScreen;
 use super::schedule::{ChangeRepeat, ChangeTime};
 
-/// What an edit applies to: the whole series, or one occurrence by its original date.
+/// What an edit applies to: the whole series, one occurrence by its original date, or that
+/// occurrence and every later one ("This and following").
 #[derive(Clone, Copy)]
 pub enum Scope {
     Series,
     Occurrence(NaiveDate),
+    Following(NaiveDate),
 }
 
 /// One event's detail page and the flows that edit it.
@@ -58,9 +61,11 @@ impl EventScreen {
                 let event = series.effective(date).unwrap_or_else(|| series.clone());
                 let changed = series.changes(date).is_some();
 
-                let header_edit = Self::edit(theme, &record, date, &series);
-                let width = ctx.window.area().size.0;
                 let me = ctx.air.me();
+                let following =
+                    series.allows(me, &[crate::Action::Recurrence]) && series.split(date).is_some();
+                let header_edit = Self::edit(theme, &record, date, &series, following);
+                let width = ctx.window.area().size.0;
                 let edit = header_edit.clone();
                 let actions = Self::actions(ctx, theme, &record, &settings, date, &series, edit);
                 // An invitee sees who invited them (the Owner) and their own answer: for this
@@ -183,16 +188,29 @@ impl EventScreen {
         this: impl FnMut(&mut Context, &Theme) + Clone + 'static,
         whole: impl FnMut(&mut Context, &Theme) + Clone + 'static,
     ) -> Flow {
+        Self::which(theme, date, this, None::<fn(&mut Context, &Theme)>, whole)
+    }
+
+    /// `scope`, with This and following events (`following`) between its two options when it's
+    /// set.
+    fn which<F: FnMut(&mut Context, &Theme) + Clone + 'static>(
+        theme: &Theme, date: NaiveDate, this: impl FnMut(&mut Context, &Theme) + Clone + 'static,
+        following: Option<F>, whole: impl FnMut(&mut Context, &Theme) + Clone + 'static,
+    ) -> Flow {
+        let offered = following.is_some();
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
-            let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
-            match index {
-                0 => FormComplete::Return(Box::new(this.clone())),
+            let [State::Enumerator(index)] = states.as_slice() else { return FormComplete::None };
+            match (*index, following.clone()) {
+                (0, _) => FormComplete::Return(Box::new(this.clone())),
+                (1, Some(following)) => FormComplete::Return(Box::new(following)),
                 _ => FormComplete::Return(Box::new(whole.clone())),
             }
         }) as Box<dyn FormSubmit>;
-        let only = format!("Only {}", date.format("%a %-d %b"));
-        let options =
+        let day = date.format("%a %-d %b");
+        let (only, from) = (format!("Only {day}"), format!("{day} and later"));
+        let mut options =
             vec![("This occurrence", only.as_str()), ("Whole series", "Every occurrence")];
+        if offered { options.insert(1, ("This and following events", from.as_str())); }
         let scope = FormItem::enumerator("Which Events?", options);
         Flow::from_form(Form::flow(theme, vec![scope], None, None, submit))
     }
@@ -232,30 +250,36 @@ impl EventScreen {
     /// ask Which Events?: This occurrence answers for it alone (`RespondOccurrence`), Whole
     /// series for the whole event. Picking the answer already given there sends nothing.
     /// Propose new time shows for anyone who may propose, with Which Events? first on a
-    /// repeating event.
+    /// repeating event. Edit details, Change time and Delete also offer This and following
+    /// events there, when this user may change the repeat and the series can be split at this
+    /// occurrence (`Event::split`; never at the first). Hide event shows on an event this user
+    /// doesn't own, and Block sender too when someone else made it.
     fn actions(
         ctx: &Context, theme: &Theme, record: &Instance<EventRecord>, settings: &Instance<Settings>,
         date: NaiveDate, series: &Event, edit: Flow,
     ) -> Vec<ActionItem> {
         let (me, width) = (ctx.air.me(), ctx.window.area().size.0);
         let can = |actions: &[crate::Action]| series.allows(me, actions);
+        let following = can(&[crate::Action::Recurrence]) && series.split(date).is_some();
         let time = |scope: Scope| {
             let (record, series) = (record.clone(), series.clone());
             Self::open(move |theme: &Theme| {
                 ChangeTime::picker(theme, record.clone(), &series, scope)
             })
         };
-        let time =
-            Self::scoped(theme, series, date, time(Scope::Occurrence(date)), time(Scope::Series));
+        let time = Self::scoped(
+            theme, series, date, time(Scope::Occurrence(date)),
+            following.then(|| time(Scope::Following(date))), time(Scope::Series),
+        );
         let propose = |scope: Scope| {
             let (record, series) = (record.clone(), series.clone());
             Self::open(move |theme: &Theme| {
                 ChangeTime::proposal(theme, record.clone(), &series, scope, width)
             })
         };
-        let propose = Self::scoped(
-            theme, series, date, propose(Scope::Occurrence(date)), propose(Scope::Series),
-        );
+        let (this, whole) = (propose(Scope::Occurrence(date)), propose(Scope::Series));
+        let propose =
+            Self::scoped(theme, series, date, this, None::<fn(&mut Context, &Theme)>, whole);
         let repeat = Flow::from_form(ChangeRepeat::form(theme, record.clone(), series, width));
         let category = Flow::from_form(Self::category(theme, record.clone(), series));
         let privacy = Self::privacy(theme, record.clone(), series);
@@ -277,16 +301,27 @@ impl EventScreen {
             let whole = move |_ctx: &mut Context, _theme: &Theme| {
                 if invitation != Some(response) { whole.send(EventMessage::Respond { response }); }
             };
-            Self::scoped(theme, series, date, this, whole)
+            Self::scoped(theme, series, date, this, None::<fn(&mut Context, &Theme)>, whole)
         };
         let invited = invitation.is_some();
+        let has_others = series.attendees().iter().any(|a| a.name() != me && !a.calendar());
+        // Someone else's event can be hidden, and whoever made it blocked.
+        let owned = series.owners().contains(&me);
+        let sender = record.pending().created_on();
+        let hide = Self::hide(settings.clone(), record, series.title());
+        let block = {
+            let settings = settings.clone();
+            Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                PeopleScreen::block(ctx, settings.clone(), sender).build(ctx, theme)(ctx, theme)
+            })
+        };
         [
             (invited, respond(Response::Accepted), "Accept", Icons::Checkmark),
             (invited, respond(Response::Tentative), "Tentative", Icons::Info),
             (invited, respond(Response::Declined), "Decline", Icons::Close),
             (can(&Self::details()), Action::flow(edit), "Edit details", Icons::Edit),
             (can(&[crate::Action::Time]), time, "Change time", Icons::Edit),
-            (can(&[crate::Action::ProposeTime]), propose, "Propose new time", Icons::Edit),
+            (can(&[crate::Action::ProposeTime]) && has_others, propose, "Propose new time", Icons::Edit),
             (can(&[crate::Action::Recurrence]), Action::flow(repeat), "Change repeat", Icons::Edit),
             (
                 can(&[crate::Action::Category]), Action::flow(category), "Change category",
@@ -298,9 +333,11 @@ impl EventScreen {
                 true, Action::flow(AttendeesScreen::flow(record.clone(), settings, date)),
                 "Attendees", Icons::Group,
             ),
+            (!owned, Action::flow(hide), "Hide event", Icons::Close),
+            (!owned && sender != me, block, "Block sender", Icons::Block),
             (
-                can(&[crate::Action::Delete]), Self::delete(theme, record, date, series), "Delete",
-                Icons::Delete,
+                can(&[crate::Action::Delete]), Self::delete(theme, record, date, series, following),
+                "Delete", Icons::Delete,
             ),
         ]
             .into_iter()
@@ -328,22 +365,22 @@ impl EventScreen {
         }
     }
 
-    /// On a repeating event, the "Which Events?" step (`scope`). An event that doesn't repeat
-    /// runs `whole` straight away.
-    fn scoped(
+    /// On a repeating event, the "Which Events?" step (`which`), with This and following events
+    /// when `following` is set. An event that doesn't repeat runs `whole` straight away.
+    fn scoped<F: FnMut(&mut Context, &Theme) + Clone + 'static>(
         theme: &Theme, series: &Event, date: NaiveDate,
-        this: impl FnMut(&mut Context, &Theme) + Clone + 'static,
+        this: impl FnMut(&mut Context, &Theme) + Clone + 'static, following: Option<F>,
         whole: impl FnMut(&mut Context, &Theme) + Clone + 'static,
     ) -> Action {
         match series.recurrence() {
-            Some(_) => Action::flow(Self::scope(theme, date, this, whole)),
+            Some(_) => Action::flow(Self::which(theme, date, this, following, whole)),
             None => Action::custom(whole),
         }
     }
 
     /// Edit details, as a flow because the header's edit icon opens it too: the scope step
-    /// first on a repeating event.
-    fn edit(theme: &Theme, record: &Instance<EventRecord>, date: NaiveDate, series: &Event) -> Flow {
+    /// first on a repeating event, with This and following events when `following` is set.
+    fn edit(theme: &Theme, record: &Instance<EventRecord>, date: NaiveDate, series: &Event, following: bool) -> Flow {
         let whole = {
             let (record, series) = (record.clone(), series.clone());
             Self::open(move |theme: &Theme| Self::edit_details(theme, record.clone(), &series))
@@ -354,15 +391,22 @@ impl EventScreen {
                 Self::edit_occurrence(theme, record.clone(), date, &series)
             })
         };
+        let later = following.then(|| {
+            let (record, series) = (record.clone(), series.clone());
+            Self::open(move |theme: &Theme| {
+                Self::edit_following(theme, record.clone(), date, &series)
+            })
+        });
         match series.recurrence() {
-            Some(_) => Self::scope(theme, date, this, whole),
+            Some(_) => Self::which(theme, date, this, later, whole),
             None => Flow::from_form(Self::edit_details(theme, record.clone(), series)),
         }
     }
 
-    /// Delete. Whole series deletes the event at once; This occurrence opens the Cancel
-    /// Occurrence review first, because cancelling can't be undone. Both end on the day screen.
-    fn delete(theme: &Theme, record: &Instance<EventRecord>, date: NaiveDate, series: &Event) -> Action {
+    /// Delete. Whole series deletes the event at once, and This and following events (when
+    /// `following` is set) ends the series the day before; This occurrence opens the Cancel
+    /// Occurrence review first, because cancelling can't be undone. All end on the day screen.
+    fn delete(theme: &Theme, record: &Instance<EventRecord>, date: NaiveDate, series: &Event, following: bool) -> Action {
         let whole = {
             let mut record = record.clone();
             move |ctx: &mut Context, theme: &Theme| {
@@ -370,6 +414,13 @@ impl EventScreen {
                 Self::back().run(ctx, theme);
             }
         };
+        let later = following.then(|| {
+            let mut record = record.clone();
+            move |ctx: &mut Context, theme: &Theme| {
+                EventRecord::split_series(ctx, &mut record, date, None);
+                Self::back().run(ctx, theme);
+            }
+        });
         let this = {
             let (record, series) = (record.clone(), series.clone());
             move |ctx: &mut Context, theme: &Theme| {
@@ -378,7 +429,28 @@ impl EventScreen {
                 flow.clone().build(ctx, theme)(ctx, theme)
             }
         };
-        Self::scoped(theme, series, date, this, whole)
+        Self::scoped(theme, series, date, this, later, whole)
+    }
+
+    /// Asks first. Hide adds the event to this user's hide list (`Settings::hidden`), so it
+    /// leaves their calendar and Invites, then closes this page and the detail page under it.
+    /// People's Hidden & blocked lists it, to unhide it. Cancel closes only this page.
+    fn hide(mut settings: Instance<Settings>, record: &Instance<EventRecord>, title: &str) -> Flow {
+        let instance = record.id();
+        let hide = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+            settings.send(SettingsMessage::HideEvent { instance });
+            Self::back_by(2).run(ctx, theme);
+        });
+        let items = vec![
+            Display::confirmation_message(&format!("Hide {title}?")),
+            Display::instructions(
+                "It won't show in your calendar or Invites. \
+                 You can unhide it in People, under Hidden & blocked.",
+            ),
+        ];
+        let bumper = Bumper::double("Hide", hide, "Cancel", Action::None);
+        let page = PageType::display("Hide Event", items, None, bumper, Offset::Center);
+        Flow::new(vec![Page::Static(Box::new(page))])
     }
 
     /// The Cancel Occurrence review: the occurrence's time and a warning. Continue cancels it
@@ -410,7 +482,7 @@ impl EventScreen {
 
     /// Save sends one message per field that changed, comparing after trimming.
     fn edit_details(theme: &Theme, mut record: Instance<EventRecord>, event: &Event) -> Form {
-        Self::details_page(theme, event, move |title, location, info, link| {
+        Self::details_page(theme, event, move |_ctx, title, location, info, link| {
             // Compare against the live event so updates received while editing are considered.
             let Some(event) = record.pending().event().cloned() else { return };
             let messages = [
@@ -428,7 +500,7 @@ impl EventScreen {
     /// `change_occurrence`; a field equal to the series' is stored as "same as the series".
     fn edit_occurrence(theme: &Theme, mut record: Instance<EventRecord>, date: NaiveDate, series: &Event) -> Form {
         let event = series.effective(date).unwrap_or_else(|| series.clone());
-        Self::details_page(theme, &event, move |title, location, info, link| {
+        Self::details_page(theme, &event, move |_ctx, title, location, info, link| {
             Self::change(&mut record, date, |changes, series| {
                 changes.set_title(title, series.title());
                 changes.set_location(location, series.location());
@@ -438,11 +510,26 @@ impl EventScreen {
         })
     }
 
+    /// Edit details for this and following events: filled with the series' values. Save splits
+    /// the series at `date` (`EventRecord::split_series`) with the fields that differ from them.
+    fn edit_following(theme: &Theme, mut record: Instance<EventRecord>, date: NaiveDate, series: &Event) -> Form {
+        Self::details_page(theme, series, move |ctx, title, location, info, link| {
+            let Some(series) = record.pending().event().cloned() else { return };
+            let mut changes = Override::default();
+            changes.set_title(title, series.title());
+            changes.set_location(location, series.location());
+            changes.set_info(info, series.info());
+            changes.set_link(link, series.link());
+            EventRecord::split_series(ctx, &mut record, date, Some(changes));
+        })
+    }
+
     /// The Edit details page, filled with `event`'s values. Save trims every field once and
     /// hands `save` the title, location, info and link; a blank title saves nothing.
     fn details_page(
         theme: &Theme, event: &Event,
-        mut save: impl FnMut(String, Option<String>, Option<String>, Option<String>) + Clone + 'static,
+        mut save: impl FnMut(&mut Context, String, Option<String>, Option<String>, Option<String>)
+            + Clone + 'static,
     ) -> Form {
         let theme = theme.clone();
         let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
@@ -451,7 +538,7 @@ impl EventScreen {
             let Some(title) = Event::optional(title) else { return FormComplete::None };
             // Save is off while Link is invalid, so `web_link` is never `Err` here.
             let link = Event::web_link(link).ok().flatten();
-            save(title, Event::optional(location), Event::optional(info), link);
+            save(ctx, title, Event::optional(location), Event::optional(info), link);
             // chk edit pages discard the submit callback's return value.
             Self::back().run(ctx, &theme);
             FormComplete::None

@@ -47,6 +47,29 @@ impl Recurrence {
         self
     }
 
+    /// Cuts the rule at `from`, a date it picks after its first one: the rule that ends the
+    /// day before, with no exceptions (`SetRecurrence` keeps the event's own), and the rule for
+    /// the rest, with the exceptions on or after `from`. A `count` goes down by the occurrences
+    /// before `from`. `None` if the rule doesn't pick `from`, or picks it first.
+    pub fn split(&self, start: NaiveDate, from: NaiveDate) -> Option<(Recurrence, Recurrence)> {
+        let first = self.first(start)?;
+        if from <= first || !self.occurs_on(from, start, self.last(start)) { return None; }
+        // `from` is on or before the `count`th date, so at most 998 steps and always fewer.
+        let count = match self.count {
+            Some(count) => {
+                let before = std::iter::successors(Some(first), |date| self.next(*date, start))
+                    .take_while(|date| *date < from).count();
+                Some(count.checked_sub(u16::try_from(before).ok()?)?)
+            }
+            None => None,
+        };
+        let exceptions = self.exceptions.range(from..)
+            .map(|(date, exception)| (*date, exception.clone())).collect();
+        let until = Some(from.pred_opt()?);
+        let head = Recurrence { until, count: None, exceptions: BTreeMap::new(), ..self.clone() };
+        Some((head, Recurrence { count, exceptions, ..self.clone() }))
+    }
+
     /// The rule `apply` and the forms share. Expects weekly days already `normalised`.
     pub fn is_valid(&self, timing: &Timing) -> bool {
         let start = timing.start_date();

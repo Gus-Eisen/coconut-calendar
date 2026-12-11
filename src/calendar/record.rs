@@ -171,6 +171,82 @@ impl EventRecord {
         Some(record)
     }
 
+    /// "This and following events" from the occurrence whose original date is `from`: applies
+    /// `changes` to them, or deletes them when it's `None`. From the first occurrence that's the
+    /// whole series, so it's changed or deleted directly. Deleting the rest only ends the
+    /// series the day before `from`. Changing them makes the rest a new series (`Event::split`)
+    /// with `changes` applied, made and shared first; then its exceptions and this user's own
+    /// single answers are sent to it, as a new event can't start with them, and only then is
+    /// the old series told to end. If that last message is lost, the rest shows twice, never
+    /// zero times. Sends nothing unless this user may change the repeat and everything
+    /// `changes` sets (`Delete` when deleting), `changes` sets something, and its new time
+    /// still fits the rule.
+    pub fn split_series(ctx: &mut Context, series: &mut Instance<EventRecord>, from: NaiveDate, changes: Option<Override>) {
+        let me = ctx.air.me();
+        let event = {
+            let state = series.pending();
+            if state.replaced_by.is_some() || state.event.deleted { return; }
+            state.event.clone()
+        };
+        let mut actions = changes.as_ref().map_or(vec![Action::Delete], Override::actions);
+        if actions.is_empty() { return; }
+        actions.push(Action::Recurrence);
+        let start = event.timing.start_date();
+        let first = event.recurrence.as_ref().and_then(|rule| rule.first(start));
+        if !event.allows(me, &actions) || first.is_none() { return; }
+        let text = |value: Option<&str>| value.map(str::to_string);
+        if first == Some(from) {
+            let messages = match changes {
+                None => vec![EventMessage::Delete],
+                Some(changes) => [
+                    changes.title().map(|title| EventMessage::SetTitle { title: title.into() }),
+                    changes.location().map(|location| {
+                        EventMessage::SetLocation { location: text(location) }
+                    }),
+                    changes.info().map(|info| EventMessage::SetInfo { info: text(info) }),
+                    changes.link().map(|link| EventMessage::SetLink { link: text(link) }),
+                    changes.timing().map(|timing| EventMessage::SetTiming { timing: *timing }),
+                ].into_iter().flatten().collect(),
+            };
+            for message in messages { series.send(message); }
+            return;
+        }
+        let Some((head, mut tail)) = event.split(from) else { return };
+        let end = EventMessage::SetRecurrence { recurrence: Some(head) };
+        let Some(changes) = changes else {
+            series.send(end);
+            return;
+        };
+        if let Some(title) = changes.title() { tail.title = title.to_string(); }
+        if let Some(location) = changes.location() { tail.location = text(location); }
+        if let Some(info) = changes.info() { tail.info = text(info); }
+        if let Some(link) = changes.link() { tail.link = text(link); }
+        if let Some(timing) = changes.timing() {
+            // `retime` ignores a time the moved rule doesn't fit.
+            tail.retime(*timing);
+            if tail.timing != *timing { return; }
+        }
+        let exceptions = tail.recurrence.as_mut()
+            .map(|rule| std::mem::take(rule.exceptions_mut())).unwrap_or_default();
+        let answers = std::mem::take(&mut tail.occurrence_responses);
+        tail.created = Utc::now().timestamp();
+        let (_, mut record) = Self::open(ctx, tail, None);
+        for (date, exception) in exceptions {
+            record.send(match exception {
+                Exception::Cancelled => EventMessage::CancelOccurrence { date },
+                Exception::Changed(changes) => EventMessage::ChangeOccurrence { date, changes },
+                Exception::Detached { by } => EventMessage::DetachOccurrence { date, by },
+            });
+        }
+        // Others' single answers can't be sent for them; they fall back to their whole answer.
+        for (date, answers) in answers {
+            if let Some(response) = answers.get(&me).copied() {
+                record.send(EventMessage::RespondOccurrence { date, response });
+            }
+        }
+        series.send(end);
+    }
+
     /// Stops sharing upcoming events: takes `name` off every event this user holds that isn't
     /// deleted, replaced or over, where they're on the role list but not as an Owner and this
     /// user may manage attendees, each through `remove_attendee`. Past events are left alone.
@@ -201,6 +277,8 @@ impl EventRecord {
     pub fn event(&self) -> Option<&Event> { (!self.event.deleted).then_some(&self.event) }
     /// Whether the event moved to a new instance.
     pub fn replaced(&self) -> bool { self.replaced_by.is_some() }
+    /// Who made this instance: the sender Block and the hide list go by.
+    pub fn created_on(&self) -> Name { self.created_on }
 
     /// Makes an instance holding `event` and shares it with everyone on its role list who may
     /// hold it (`Event::may_hold`), except this user: AIR panics if an instance is shared with
@@ -241,7 +319,12 @@ impl EventRecord {
                 })
                 .collect();
             *rule.exceptions_mut() = exceptions;
-            rule.pruned(start)
+            // Working out an invalid rule's dates could panic (an `interval` of 0), and `valid`
+            // below stores such an event deleted anyway.
+            match rule.is_valid(&event.timing) {
+                true => rule.pruned(start),
+                false => rule,
+            }
         });
         let valid = !event.title.trim().is_empty() && event.timing.is_valid()
             && (rekey || !exceptions)

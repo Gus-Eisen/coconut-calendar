@@ -50,6 +50,8 @@ impl Settings {
     }
 
     pub fn defaults(&self) -> &BTreeMap<Name, Role> { &self.defaults }
+    pub fn hidden_events(&self) -> &BTreeSet<Id> { &self.hidden_events }
+    pub fn hidden_senders(&self) -> &BTreeSet<Name> { &self.hidden_senders }
 
     pub fn calendar_shown(&self, owner: Name) -> bool { self.shown_calendars.contains(&owner) }
 

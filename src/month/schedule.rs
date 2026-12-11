@@ -9,7 +9,7 @@ use ramp::prism::air::Instance;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::{Event, EventMessage, EventRecord, Recurrence, Repeat, Timing};
+use crate::{Event, EventMessage, EventRecord, Override, Recurrence, Repeat, Timing};
 
 use super::{DayScreen, EventScreen};
 use super::detail::Scope;
@@ -20,13 +20,16 @@ pub struct ChangeTime;
 impl ChangeTime {
     /// For the whole series, the times are the first occurrence's, and its start can't move
     /// past the repeat's Until. One occurrence starts from its own times and can move to any
-    /// date the form allows, even past Until.
+    /// date the form allows, even past Until. This and following events starts from the
+    /// series' times on that date, also up to Until.
     pub fn picker(theme: &Theme, record: Instance<EventRecord>, series: &Event, scope: Scope) -> Form {
+        let until = series.recurrence().and_then(Recurrence::until);
         let (current, latest) = match scope {
-            Scope::Series => {
-                (*series.timing(), series.recurrence().and_then(|recurrence| recurrence.until()))
-            }
+            Scope::Series => (*series.timing(), until),
             Scope::Occurrence(date) => (series.occurrence(date).unwrap_or(*series.timing()), None),
+            Scope::Following(date) => {
+                (series.series_timing(date).unwrap_or(*series.timing()), until)
+            }
         };
         let series_now = series.clone();
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
@@ -62,7 +65,8 @@ impl ChangeTime {
     /// with a say agrees.
     pub fn proposal(theme: &Theme, mut record: Instance<EventRecord>, series: &Event, scope: Scope, width: f32) -> Form {
         let (current, latest, occurrence) = match scope {
-            Scope::Series => {
+            // Propose new time never offers This and following events.
+            Scope::Series | Scope::Following(_) => {
                 (*series.timing(), series.recurrence().and_then(Recurrence::until), None)
             }
             Scope::Occurrence(date) => {
@@ -109,9 +113,10 @@ impl ChangeTime {
         Form::flow(theme, Self::steps(timed, times, zone), Some(review), Some(success), submit)
     }
 
-    /// Continue sends `set_timing` (whole series) or `change_occurrence` (one occurrence)
-    /// unless nothing changed, then goes back to the detail page. A whole-series review warns
-    /// about single changes the new time drops. If the steps fail their checks, the review
+    /// Continue sends `set_timing` (whole series) or `change_occurrence` (one occurrence), or
+    /// splits the series (`EventRecord::split_series`) for this and following events, unless
+    /// nothing changed, then goes back to the detail page. A whole-series or following review
+    /// warns about single changes the new time drops. If the steps fail their checks, the review
     /// says to go back and Continue does nothing: the review is the last page, so chk stays.
     fn flow(theme: &Theme, edit: Edit, zone: Tz, steps: Vec<FormItem>, width: f32) -> Form {
         let Edit { mut record, series, scope, current } = edit;
@@ -123,6 +128,9 @@ impl ChangeTime {
             let dropped = match scope {
                 Scope::Series => series.dropped_by_timing(&new),
                 Scope::Occurrence(_) => 0,
+                Scope::Following(date) => {
+                    series.split(date).map_or(0, |(_, rest)| rest.dropped_by_timing(&new))
+                }
             };
             let table = |label: &str, timing: &Timing| {
                 Self::table(label, timing, &review_theme, width)
@@ -131,7 +139,7 @@ impl ChangeTime {
                 .chain(ChangeRepeat::warning(dropped))
                 .collect()
         };
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
+        let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
             let Some(timing) = Timing::from_states(states, zone) else { return FormComplete::None };
             match scope {
                 _ if timing == current => {}
@@ -140,6 +148,12 @@ impl ChangeTime {
                     EventScreen::change(&mut record, date, |changes, series| {
                         changes.set_timing(timing, series.series_timing(date))
                     })
+                }
+                Scope::Following(date) => {
+                    // `current` is the series' time on `date`.
+                    let mut changes = Override::default();
+                    changes.set_timing(timing, Some(current));
+                    EventRecord::split_series(ctx, &mut record, date, Some(changes));
                 }
             }
             EventScreen::back()
