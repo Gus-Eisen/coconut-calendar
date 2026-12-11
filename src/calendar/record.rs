@@ -171,10 +171,11 @@ impl EventRecord {
         Some(record)
     }
 
-    /// Stop sharing past events: takes `name` off every event this user holds that isn't
+    /// Stops sharing upcoming events: takes `name` off every event this user holds that isn't
     /// deleted, replaced or over, where they're on the role list but not as an Owner and this
-    /// user may manage attendees, each through `remove_attendee`. Returns how many. They keep
-    /// anything they already saw.
+    /// user may manage attendees, each through `remove_attendee`. Past events are left alone.
+    /// Returns how many. They keep anything they already saw. People's Remove and its change to
+    /// Availability call it.
     pub fn stop_sharing(ctx: &mut Context, name: Name) -> usize {
         let (me, now) = (ctx.air.me(), Utc::now());
         let mut count = 0;

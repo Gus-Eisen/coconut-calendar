@@ -14,7 +14,8 @@ use super::{DayScreen, EventScreen};
 use super::request::RequestScreen;
 
 /// The People tab: this user's sharing defaults. Everyone on it gets every new event this user
-/// creates, with their role; changing it never touches events already made. They're this
+/// creates, with their role. Removing someone, or changing them to Availability, takes them off
+/// this user's upcoming events; other changes leave events already made alone. They're this
 /// user's own settings, so Add Person, Rename, Change role and Remove always show. Below them,
 /// "Shared with me" lists the calendars others share with this user, each shown or hidden.
 pub struct PeopleScreen;
@@ -141,12 +142,10 @@ impl PeopleScreen {
                 let (_, original) = Self::profile(ctx, name);
                 let rename = Self::rename(theme, settings.clone(), name, &username, original);
                 let rename = Flow::from_form(rename);
-                let stop = Self::stop_sharing(name, avatar.clone());
                 let remove = Self::remove(settings.clone(), name, avatar.clone(), &username);
                 let actions = vec![
                     ActionItem::new(Action::flow(rename), "Rename", Icons::Edit),
                     ActionItem::new(Action::flow(change), "Change role", Icons::Edit),
-                    ActionItem::new(Action::flow(stop), "Stop sharing", Icons::Close),
                     ActionItem::new(Action::flow(remove), "Remove", Icons::Delete),
                 ];
                 let items = vec![
@@ -354,25 +353,48 @@ impl PeopleScreen {
     }
 
     /// chk selects the first option, so put the current role there on this form. Becoming
-    /// Availability shares this user's busy times with them; leaving it re-keys them
-    /// (`Busy::rekey`), so they stop getting updates.
+    /// Availability takes them off this user's upcoming events (`EventRecord::stop_sharing`)
+    /// and shares this user's busy times with them; leaving it re-keys them (`Busy::rekey`), so
+    /// they stop getting updates. Other changes leave existing events alone.
     fn change_role(theme: &Theme, mut settings: Instance<Settings>, name: Name, current: Role) -> Form {
         let roles = std::iter::once(current)
             .chain(Role::options().into_iter().filter(|role| *role != current))
             .collect::<Vec<_>>();
         let options = roles.iter().map(|role| (role.label(), role.description())).collect();
         let input = FormItem::enumerator("Change Role", options);
+        let review_roles = roles.clone();
+        let review = move |states: &Vec<State>| {
+            let [State::Enumerator(index)] = states.as_slice() else { return vec![] };
+            let Some(role) = review_roles.get(*index).copied() else { return vec![] };
+            let rows = vec![
+                TableItem::new("Current", current.label()), TableItem::new("New", role.label()),
+            ];
+            let note = match role {
+                _ if role == current => "Their role stays the same.",
+                Role::Availability => {
+                    "They'll be taken off every upcoming event you manage and will see only \
+                     when you're busy. Past events stay as they are."
+                }
+                _ => {
+                    "Events they already have stay as they are. \
+                     They'll get every new event you create, with this role."
+                }
+            };
+            vec![Display::table("Role", rows, None), Display::instructions(note)]
+        };
         let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
             let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
             let role = roles[*index];
             if role != current && settings.pending().defaults().contains_key(&name) {
+                if role == Role::Availability { EventRecord::stop_sharing(ctx, name); }
                 settings.send(SettingsMessage::SetDefault { name, role });
                 if role == Role::Availability { Busy::current(ctx).share(name); }
                 if current == Role::Availability { Busy::rekey(ctx, &settings); }
             }
             EventScreen::back()
         }) as Box<dyn FormSubmit>;
-        Form::flow(theme, vec![input], None, None, submit)
+        let review = Some(Review::new("Change Role Review", review));
+        Form::flow(theme, vec![input], review, None, submit)
     }
 
     /// Starts with `current`, the name shown now. Saving `original` (their username) or nothing
@@ -396,58 +418,43 @@ impl PeopleScreen {
         Form::flow(theme, vec![input], None, None, submit)
     }
 
-    /// Asks first. Stop sharing takes them off the events they hold that aren't over
-    /// (`EventRecord::stop_sharing`), then replaces this page with one that says how many.
-    /// Cancel closes only this one. It changes neither People nor `Busy`.
-    fn stop_sharing(name: Name, avatar: AvatarContent) -> Flow {
-        let done = avatar.clone();
-        let stop = Action::custom(move |ctx: &mut Context, theme: &Theme| {
-            let message = match EventRecord::stop_sharing(ctx, name) {
-                0 => "No events to stop sharing.".to_string(),
-                1 => "1 event stopped sharing with them.".to_string(),
-                count => format!("{count} events stopped sharing with them."),
-            };
-            let avatar = done.clone();
-            FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
-                let items = vec![
-                    Display::avatar(avatar.clone(), AvatarPurpose::None),
-                    Display::confirmation_message(&message),
-                ];
-                let page =
-                    PageType::display("Stopped Sharing", items, None, Bumper::Done, Offset::Center);
-                Flow::new(vec![Page::Static(Box::new(page))]).build(ctx, theme)(ctx, theme)
-            })).run(ctx, theme)
-        });
-        let items = vec![
-            Display::avatar(avatar, AvatarPurpose::None),
-            Display::confirmation_message("Stop sharing upcoming events?"),
-            Display::instructions(
-                "They'll be taken off every event that isn't over yet and that you can manage. \
-                 They keep anything they already saw.",
-            ),
-        ];
-        let bumper = Bumper::double("Stop sharing", stop, "Cancel", Action::None);
-        let page = PageType::display("Stop Sharing", items, None, bumper, Offset::Center);
-        Flow::new(vec![Page::Static(Box::new(page))])
-    }
-
-    /// Asks first. Remove closes this page and the person's page under it; Cancel only this one.
-    /// Removing someone with the Availability role re-keys this user's busy times
-    /// (`Busy::rekey`), so they stop getting updates.
+    /// Asks first. Remove takes them off this user's upcoming events (`EventRecord::stop_sharing`)
+    /// before it takes them out of People, then closes this page and the person's page under it
+    /// and shows how many events changed. Cancel closes only this page. Removing someone with
+    /// the Availability role re-keys this user's busy times (`Busy::rekey`), so they stop
+    /// getting updates.
     fn remove(mut settings: Instance<Settings>, name: Name, avatar: AvatarContent, username: &str) -> Flow {
+        let (done, removed) = (avatar.clone(), format!("{username} removed from People."));
         let remove = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+            let count = EventRecord::stop_sharing(ctx, name);
             let role = settings.pending().defaults().get(&name).copied();
             settings.send(SettingsMessage::RemoveDefault { name });
             if role == Some(Role::Availability) { Busy::rekey(ctx, &settings); }
-            FormComplete::Return(Box::new(|ctx: &mut Context, theme: &Theme| {
-                EventScreen::back().run(ctx, theme)
+            let events = match count {
+                0 => "They weren't on any of your upcoming events.".to_string(),
+                1 => "Taken off 1 upcoming event. Past events stay as they are.".to_string(),
+                count => format!("Taken off {count} upcoming events. Past events stay as they are."),
+            };
+            let items = vec![
+                Display::avatar(done.clone(), AvatarPurpose::None),
+                Display::confirmation_message(&removed), Display::instructions(&events),
+            ];
+            let page =
+                PageType::display("Person Removed", items, None, Bumper::Done, Offset::Center);
+            let flow = Flow::new(vec![Page::Static(Box::new(page))]);
+            FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
+                let flow = flow.clone();
+                FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
+                    flow.clone().build(ctx, theme)(ctx, theme)
+                })).run(ctx, theme)
             })).run(ctx, theme)
         });
         let items = vec![
             Display::avatar(avatar, AvatarPurpose::None),
             Display::confirmation_message(&format!("Remove {username}?")),
             Display::instructions(
-                "They'll stop getting new events. Events they already have stay shared.",
+                "They'll be removed from People and taken off every upcoming event you manage. \
+                 Past events stay as they are.",
             ),
         ];
         let bumper = Bumper::double("Remove", remove, "Cancel", Action::None);
