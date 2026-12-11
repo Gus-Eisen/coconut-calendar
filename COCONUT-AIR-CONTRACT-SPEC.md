@@ -178,8 +178,8 @@ until the counterparties agree. The counterparty rule above doesn't depend on
 the proposer's role: Owners plus attendees who have `Accepted`. Entries with
 `calendar: true` are never `Accepted`, so layer entries are never
 counterparties. Availability members don't propose on events, because they
-can't hold one; they send a request on the Owner's Busy instance (see
-Visibility, step 7). `TimeProposal` and its review serve invitees only.
+can't hold one; they send a `MeetingRequest` to the Owner (see "Requests"
+under Visibility, step 7b). `TimeProposal` and its review serve invitees only.
 
 UI: see 28 (proposing a new time) and 29 (a counterparty agreeing or
 declining).
@@ -715,8 +715,8 @@ tables and save messages also keep `format_time`.
 
 ### Contracts and messages
 
-Coconut stores its data in two AIR contracts today (a third, for busy times,
-comes in step 7). There is no single calendar
+Coconut stores its data in four AIR contracts since step 7: `EventRecord`,
+`Settings`, `Busy` (7a) and `MeetingRequest` (7b). There is no single calendar
 instance: each event is its own instance (see "Inviting people"), and each
 user has one private settings instance. Changes to an event are messages to
 that event's instance. AIR checks each message's signature before it's
@@ -729,9 +729,10 @@ AIR stores data with postcard, which can't read old data once a stored type
 changes, and an app that opens an instance of an old layout fails at launch.
 So changing the fields of `Event`, `Attendee`, `Override`, `Recurrence`,
 `EventInit`, `EventRecord` or `Settings` needs a new contract id
-(`CoconutEventV6`, `CoconutSettingsV6` today). Postcard stores enum variants
+(`CoconutEventV6`, `CoconutSettingsV6` today). The same goes for `Busy`,
+`BusyBlock` and `MeetingRequest`. Postcard stores enum variants
 by position, so new variants of `EventMessage`, `SettingsMessage`,
-`Exception`, `Frequency` and the like are only appended and need no new id.
+`BusyMessage`, `RequestMessage`, `Exception`, `Frequency` and the like are only appended and need no new id.
 That's fine before release, because nobody uses Coconut yet.
 
 **`EventRecord`** (`Id::hash("CoconutEventV6")`): one event in its own
@@ -747,8 +748,9 @@ instance, shared with everyone on its role list who may see it.
   `created_by` to the signer; if the role list names no Owner, the signer
   becomes one. An event that can't be stored (blank title, invalid timing or
   repeat rule, or starting exceptions on a new event) is kept `deleted`,
-  since `init` can't refuse it. `private` is cleared if anyone on the list
-  isn't an Owner (to change in step 7: see Visibility).
+  since `init` can't refuse it. Since 7a, `private` is cleared only if a
+  `calendar: true` entry isn't an Owner (`may_be_private`; see "Private
+  events" under Visibility).
 - `EventMessage`, in this order (append only): `Delete`, `SetTitle`,
   `SetTiming`, `SetLocation`, `SetInfo`, `SetLink`, `SetCategory`,
   `SetPrivate`, `SetRecurrence`, `CancelOccurrence { date }`,
@@ -775,13 +777,72 @@ this order: `SetDefault`, `RemoveDefault`, `HideEvent`, `UnhideEvent`,
 `HideSender`, `UnhideSender`, `SetNickname`, `ClearNickname`,
 `ShowCalendar`, `HideCalendar`.
 
-**`Busy`** (step 7, decided 2026-12-10, not built): one instance per Owner that
-gives Availability members their busy times. New contract id (for example
-`CoconutBusyV7`); the event contract isn't involved. See "Busy times" under
-Visibility.
+**`Busy`** (step 7a, built 2026-12-10, `4a1062c`): one Owner's busy times
+for their Availability members, in `src/calendar/busy.rs`. Contract id
+`Id::hash("CoconutBusyV7")`; the event contract isn't involved.
+
+- `type Init = u32`, the *epoch*, starting at 0. The location is
+  `hash(epoch, owner)`, so every device signed in as the Owner opens the same
+  instance for an epoch with `ctx.air.instances::<Busy>().create(epoch)`, the
+  same trick as `Settings`. A `()` init would give one fixed location, which
+  can't be re-keyed. A re-key is epoch + 1.
+- State: `owner` (the init's signer), `epoch`, `blocks:
+  BTreeMap<EventId, BusyBlock>` and `retired`.
+- `BusyBlock { timing: Timing, recurrence: Option<Recurrence> }`. The
+  recurrence keeps its rule and exceptions with all details stripped:
+  `Cancelled` stays, `Detached { .. }` becomes `Cancelled`, and
+  `Changed(override)` keeps only the override's timing (or is dropped if it
+  has none). Blocks hold no title, location, info, link, category, attendees
+  or other events' ids, and never an `Event`, because `Event`'s layout changes
+  in the 6e bump. `BusyBlock::is_valid` checks the timings, and `apply` drops
+  invalid blocks (`Timing::instants` panics on them).
+- `BusyMessage` (append only): `Sync { set: BTreeMap<EventId, BusyBlock>,
+  remove: BTreeSet<EventId> }` and `Retire`. `apply` takes messages only
+  from `owner`, and a retired epoch ignores everything.
+- `Busy::current(ctx)` finds the live epoch by walking: open epoch 0, then
+  the next while the opened one is retired. The first non-retired one is
+  current. Walking doesn't rely on listing instances made on the Owner's
+  other devices.
+- `Busy::reconcile` runs on an Owner's device from the Home page build. It
+  builds the wanted blocks from `Agenda::own(me)` (My calendar, not
+  declined), diffs them against `pending()` and sends one `Sync` or nothing,
+  so it settles after one send. It does nothing while no default is
+  Availability. Blocks are keyed by the event's **current** `EventId`: the
+  wanted set is rebuilt from scratch each pass, so a re-key is "remove old
+  id, add new id" in one `Sync`. An epoch's first `Sync` also shares it with
+  every Availability default.
+- `Busy::rekey` creates epoch e+1, copies e's blocks into it with `Sync`,
+  shares it with the remaining Availability defaults, and only then sends
+  `Retire` to e. If a device stops halfway, the next pass finds e+1 by
+  walking. See "Busy times" under Visibility.
+
+**`MeetingRequest`** (step 7b, built 2026-12-10, `3533865`): one new meeting
+that an Availability person asks an Owner for, one instance per request, in
+`src/calendar/request.rs`. Contract id `Id::hash("CoconutRequestV7")`. It is
+its own contract rather than a message on `Busy`, because only `Busy`'s owner
+may send Busy messages, and a Busy re-key would strand open requests.
+`Busy` and `BusyMessage` are unchanged.
+
+- `RequestInit { id: EventId, owner: Name, title: String, timing: Timing }`.
+  `id` is random, so every init makes a new instance.
+- State: `id`, `requester` (the init's signer), `owner`, `title`, `timing`
+  and `answer: Option<RequestAnswer>` (`Accepted` or `Declined`).
+- `init` trims the title. An invalid request (title not 1 to 100 characters,
+  not `Timing::Timed`, or invalid timing) can't be refused, so it is kept but
+  never shown (`is_valid`).
+- `RequestMessage` (append only): `Answer { accepted: bool }`. `apply` takes
+  it only from `owner`, and only while `answer` is `None`: the first answer
+  wins, and a requester can't answer their own request.
+- `MeetingRequest::create(ctx, owner, title, timing)` makes the instance and
+  shares it with `owner`; it makes nothing if `owner` is this user.
+  `accept` creates the event first, then sends `Answer { accepted: true }`;
+  `decline` sends `Answer { accepted: false }`.
+- It stores a `Timing`: if the 6e bump changes `Timing`'s layout, this
+  contract needs `CoconutRequestV8` at the same time (see "Still open").
 
 **Versioning plan (decided 2026-12-10).** `CoconutEventV6` and
-`CoconutSettingsV6` don't change through step 6d. There is one
+`CoconutSettingsV6` don't change through step 7 (step 7 adds only the new
+`CoconutBusyV7` and `CoconutRequestV7`). There is one
 `CoconutEventV7` bump, at the start of 6e, for the per-occurrence answers map
 (see Exceptions); any other event layout change is batched into that same
 bump, so there is only ever one reset. Step 7 adds the new Busy contract id
@@ -982,7 +1043,7 @@ occurrence.
 | -------- | ---------------- |
 | `Respond { response }` | An attendee on the role list, for their own response only (whole event). |
 | `RespondOccurrence { date, response }` (planned, step 6e) | An attendee on the role list, for their own answer to one occurrence. |
-| `propose_time` (planned, step 6e) | Anyone with the `ProposeTime` action: Owner, Editor and Viewer, so invitees can (decided 2026-12-10). With `occurrence`, proposes moving just that one. Availability members can't; they send a request on the Busy instance (step 7). |
+| `propose_time` (planned, step 6e) | Anyone with the `ProposeTime` action: Owner, Editor and Viewer, so invitees can (decided 2026-12-10). With `occurrence`, proposes moving just that one. Availability members can't; they send a `MeetingRequest` (step 7b). |
 | `answer_proposal` (planned, step 6e) | A counterparty (see `TimeProposal`). |
 
 Deleting doesn't remove anything, because data sent to AIR is permanent. A
@@ -1086,6 +1147,34 @@ Screens (step 6):
   month and day lists, stays under Answered, and the answer can be changed
   later. A red dot on the Invites navigation item itself is wanted but not
   built: see section 6.
+- **Meeting requests** (7b): Invites' first section, **Meeting requests
+  (N)**, lists the `MeetingRequest`s waiting for the Owner's answer, soonest
+  first, each row with a dot and "From {name} · Thu 19 Nov, 6 PM". With
+  nothing to show, Invites says "No invites or requests. Events people invite
+  you to, and meeting requests, show up here." A row opens the **Meeting
+  Request** page: "{name} proposed a new meeting.", a "Meeting request" table
+  with Title and the time rows, "You already have something at this time." if
+  it overlaps the Owner's own calendar (only while waiting), and a
+  `Bumper::double` with **Accept** and **Decline**. Accept creates the event
+  and stays on the page, which then says "You accepted this request." Decline
+  sends the answer and closes the page (chk pops after the secondary button),
+  so "You declined this request." shows only if the page is open when another
+  device declines. Either way the row leaves Invites. If the requester is no
+  longer an Availability default (or the request is invalid or over) while
+  it's waiting, the page says "This request is no longer available."
+- **Propose a Meeting** (7b, requester): People > Shared with me > an
+  Availability owner's page gets a **Propose a Meeting** bumper. It opens a
+  form: "Meeting Title" (hint "Meeting title"; blank is invalid, over 100
+  characters shows "Must be 100 characters or fewer."), "Date", "Start Time"
+  and "End Time", as in the new-event form. The "Request Review" shows a
+  "Meeting request" table with To, Title and the time rows, or only "Go back
+  and pick a time when they're free." if the slot overlaps the Owner's Busy.
+  Submit checks again against the live Busy. Success "Request Sent" says
+  "Request sent to {name}", or "Request not sent." Under the page's table,
+  **Your requests** lists this user's requests to that owner that haven't
+  ended: the title, and "{Thu 19 Nov, 6 PM} · Waiting" (or Accepted or
+  Declined), with no flow. An accepted request's event reaches the requester
+  as an invite already Accepted, in their My calendar and Invites > Answered.
 - **Invitation** (UI: see 27): the invitee's view is the existing event page,
   not a separate Invitation page (built in 6c). While the answer is Pending it
   shows "You're invited."; the table gets **From** (the event's Owner, by
@@ -1177,11 +1266,21 @@ Screens (step 5, updated in 6a and 6b):
   shared), what it sees and what they can do. That page's help text under
   the AirName reads "Turn it on to see their events in your calendar. Your role
   comes from the events they've shared with you." (2026-12-10). The page also
-  has Rename, Change role and Remove. Under the table an
+  has Rename, Change role, **Stop sharing** and Remove. Under the table an
   **AirName** block shows the person's full `Name` string, wrapped, with a Copy
   button, for people in People and under Shared with me (6c). Remove asks for
   confirmation (Remove / Cancel) and says "They'll stop getting new events.
-  Events they already have stay shared." chk's role list always starts on the
+  Events they already have stay shared." **Stop sharing** (7a) is the bulk
+  "Stop sharing past events". Its confirmation is titled "Stop sharing past
+  events?" and says "They'll be taken off every event that isn't over yet and
+  that you can manage. They keep anything they already saw." (Stop sharing /
+  Cancel). `EventRecord::stop_sharing` then calls `remove_attendee` for each
+  held event that isn't deleted, replaced or over, where the person is on the
+  list but not as an Owner and this user may manage attendees. The result page
+  "Stopped Sharing" says "N events stopped sharing with them." ("1 event
+  stopped sharing with them." for one, "No events to stop sharing." for
+  none). It doesn't touch Busy or People. Someone already removed from People
+  has no person page, so Stop sharing can't reach them. chk's role list always starts on the
   first option, so Change role puts the current role first and marks it, rather
   than leaving Availability selected by default. The person page's "Can" row
   (`Role::abilities`) was shortened on 2026-12-10 so it fits on the iPhone
@@ -1195,20 +1294,24 @@ Screens (step 5, updated in 6a and 6b):
 - **Shared with me** (see "Calendar layers") lists the calendars others share
   with this user. A row's subtitle says what the user can do there and whether
   it is shown, for example "You can edit their calendar · Hidden" (6c).
-  Deferred to step 7: these subtitles (`Role::on_theirs`) come from the same
-  event-derived role as "Role on their events", so they can mislead the same
-  way, for example "You can see their calendar" when the owner has set the
-  user to Availability. The role shown is the user's role on that owner's
+  Since 7a, an owner with a live `Busy` shared with this user shows as
+  Availability (for example "You see their availability · Hidden"), which
+  wins over the event-derived role. That settles the subtitles
+  (`Role::on_theirs`) deferred from the role-wording change: they came from
+  the same event-derived role and could mislead, for example "You can see
+  their calendar" when the owner had set the user to Availability. The role shown is the user's role on that owner's
   newest event (decided 2026-12-10), built in 6d as the role on the event that
   **starts** latest, because events store no creation time and `EventId` is random: `Agenda::new` sorts each
   owner's layer events by (owner, start, id), where start is
   `Timing::starts(Tz::UTC)`, and a tie goes to the larger `EventId`. Whether
   the 6e bump should add a creation time so "newest" can mean newest created
   is open.
-- Availability members: no events are shared with them until step 7 (then they
-  get the Owner's Busy instance, see Visibility); the person page says
-  "Availability sharing comes in a later step; no events are shared with them
-  yet."
+- Availability members (since 7a and 7b): they get the Owner's Busy
+  instance, not events (see Visibility). The person page and the Add Person
+  review say "They see when you're busy, but no titles or details. Their
+  meeting requests show in Invites." On an Availability shared calendar's
+  page, the instructions read "Turn it on to see when they're busy in your
+  calendar." and the role row reads Availability.
 - The History log (UI: see 23) is not in the order of work; the event detail
   page shows Created by and Last changed by instead.
 
@@ -1225,14 +1328,17 @@ pub enum Visibility {
 }
 ```
 
-**Built so far (6b):** visibility is enforced per event by **who the event's
-instance is shared with**, not by separate instances per visibility. Only
-roles whose visibility fits an event can hold its instance
-(`Event::visible_to`): `Details` and `Private` roles can; `FreeBusy` cannot,
-so Availability members receive nothing yet. A private event can have Owners
-only: `SetPrivate(true)` is ignored while a non-Owner is on the event, and
-`init` clears `private` if the role list has a non-Owner. The decisions of
-2026-12-10 for step 7 follow below. None of them is built.
+**Built (6b, with the 7a private rules):** visibility is enforced per event
+by **who the event's instance is shared with**, not by separate instances per
+visibility. Whether an entry may hold an event's instance is decided per
+entry by `Event::may_hold(&Attendee)` (7a, which replaced the role-only
+`visible_to`): an Owner always may; a `Details` role (Viewer, Editor) may
+unless the event is private and the entry is `calendar: true`; `FreeBusy`
+and `None` never may. Availability members get busy times from `Busy`
+instead. A private event may have non-Owner attendees only as explicit
+invites (`calendar: false`): `may_be_private` is true while every
+`calendar: true` entry is an Owner. The decisions of 2026-12-10 for step 7
+follow below; 7a and 7b built them.
 
 Roles control *changes* by checking the sender's role when a message is applied.
 That can't control *reading*: anyone who has an AIR instance's `Location` has
@@ -1242,42 +1348,82 @@ given which instance:
 | Instance | Contains | Given to |
 | ---------- | ---------- | ---------- |
 | Event (one per event) | Full details of that event | Roles whose visibility fits (`Details`, `Private`), and anyone explicitly invited |
-| Busy (one per Owner, step 7) | The times of every event the Owner holds, no other details | Every Availability member in the Owner's People |
+| Busy (one per Owner, in epochs since 7a) | The times of the events in the Owner's My calendar, no other details | Every Availability member in the Owner's People |
+| Meeting request (one per request, 7b) | A proposed new meeting: title and timed timing | The requester and the Owner |
 
-**Busy times (step 7, decided 2026-12-10).** An Availability member gets busy
-times from one `Busy` instance per Owner, not from the events themselves.
+**Busy times (step 7, decided 2026-12-10; built in 7a, `4a1062c`).** An
+Availability member gets busy times from one `Busy` instance per Owner, not
+from the events themselves. The contract is described in "Contracts and
+messages".
 
-- It is its own contract with a new id (for example `CoconutBusyV7`), with no
-  change to the event contract. `Init` is `()`, so its location is
-  `hash((), owner)`, the same trick as `Settings`: every device signed in as
-  the Owner opens the same instance. Only that Owner's clients write to it.
-- It holds one block per event: timing, recurrence, and whether it is deleted
-  or cancelled. Times only: no title, location, info or attendees.
-- It includes every event the Owner holds, private events too (a private event
-  still blocks time).
-- It is shared with every Availability default in the Owner's People.
-  Removing an Availability person is one re-key of one instance.
-- An Owner's device reconciles it from the `EventRecord`s it holds, so it also
+- It is its own contract, `CoconutBusyV7`, with no change to the event
+  contract. `Init` is a `u32` epoch from 0, so its location is
+  `hash(epoch, owner)`: every device signed in as the Owner opens the same
+  instance for an epoch. The current epoch is found by walking from 0 past
+  retired ones. Only that Owner's clients write to it, and a retired epoch
+  ignores everything.
+- It holds one `BusyBlock` per event: the timing and the recurrence with its
+  exceptions cut down to times (`Cancelled` and `Detached` as `Cancelled`, a
+  `Changed` with only its timing). Deleted, replaced and cancelled-whole
+  events simply have no block. Times only: no title, location, info or
+  attendees.
+- It includes every event in the Owner's My calendar (`layer(me)` is `None`)
+  that they haven't declined, private events (a private event still blocks
+  time) and pending, tentative or accepted one-off invites included. Layer
+  events from other people's calendars don't block the Owner's time.
+- It is shared with every Availability default in the Owner's People: when a
+  new epoch is made, on Add Person or Change role to Availability, and on an
+  epoch's first `Sync`. Removing an Availability person, or changing them to
+  another role, is one re-key of one instance (epoch + 1), shared only with
+  the remaining Availability defaults.
+- An Owner's device reconciles it from the Home page build, so it also
   mirrors edits an Editor made. It is only as fresh as the Owner's last
-  running device, and an Editor's edit is mirrored only once an Owner's device
-  runs. It covers events that already exist, not just new ones.
+  Home build, and an Editor's edit is mirrored only once an Owner's device
+  builds Home. It covers events that already exist, not just new ones.
 - A shown Availability layer appears in Home as "Busy" blocks (see "Calendar
-  layers" and Screens below).
-- To settle in step 7: how a block is keyed, since a re-key changes the
-  event's `EventId`.
-- **Requests.** An Availability person proposes a **new meeting in a free
-  slot** (title and timing) as a request message on the Busy instance (an
-  appended message that Availability may send). The Owner accepts it, and the
-  Owner's client creates a real event. Proposing a move of an existing event
-  could come later without a schema change. There is no screen for the Owner's
-  side of a request yet (screens 28 and 29 are for invitees).
+  layers" and Screens below). On the Availability side, `instances::<Busy>()
+  .list()` keeps instances whose owner isn't this user, aren't retired, whose
+  owner passes the contacts filter and isn't a hidden sender; with two live
+  ones from the same owner, the higher epoch wins.
+- Settled in 7a: a block is keyed by the event's **current** `EventId`. The
+  reconciler rebuilds the wanted blocks each pass, so a re-key is "remove
+  old id, add new id" in the same `Sync`, and no lineage is tracked.
+- **Requests (built in 7b, `3533865`).** An Availability person proposes a
+  **new meeting in a free slot** (title and timing) as its own
+  `MeetingRequest` instance (see "Contracts and messages"), not a message on
+  Busy. Only a timed meeting can be requested. The free-slot check runs on
+  the requester's side only, at the review and again at submit, against the
+  Owner's live Busy (`Busy::overlaps`); all-day blocks and all-day events
+  don't count as busy. If it overlaps, or there's no live Busy, the review
+  says "Go back and pick a time when they're free." and nothing is sent.
+  The Owner sees a request only while the requester is an Availability
+  default, isn't a hidden sender, the request is valid and its time hasn't
+  ended; otherwise it is hidden, not deleted. The Owner accepts it, and the
+  Owner's device first creates a real event (`EventRecord::create_with`):
+  the request's title and timing, Personal, not private, the Owner's People
+  defaults as usual, and the requester as Viewer with response `Accepted`
+  and `calendar: false`. Only then does it send `Answer { accepted: true }`.
+  Declining sends only `Answer { accepted: false }`. The Owner isn't stopped
+  from accepting an overlapping request; the request page only warns. The
+  Owner's side is the "Meeting requests" section of Invites and the
+  "Meeting Request" page (see "Inviting people", screens). Proposing a move
+  of an existing event is not built.
 
-**Private events (decided 2026-12-10, step 7, not built).** Private hides an
+**Private events (decided 2026-12-10, built in 7a).** Private hides an
 event only from `calendar: true` entries, that is, from people who get the
 Owner's calendar as a layer. It does not limit who may be invited: explicitly
 invited attendees are allowed on a private event, so making an event private
-no longer means removing everyone first. This changes `visible_to` and
-`may_be_private`, with no schema change. The role table's "can't see private
+no longer means removing everyone first. This replaced `visible_to` with the
+per-entry `Event::may_hold` and changed `may_be_private`, with no schema
+change. `create`, `open`, `AddAttendee`, `SetAttendeeRole`,
+`detach_occurrence` and Invite people use `may_hold`; `SetAttendeeRole`
+re-checks every one of the person's entries. Attendees no longer says
+"Private events can't be shared.", and an occurrence of a private series can
+be detached (the copy stays private). The Private picker refuses with "Only
+Owners see private events in a shared calendar. Remove people who get your
+calendar from this event first." Making an existing event private while it
+has non-Owner `calendar: true` entries still isn't offered; that would need a
+re-key. The role table's "can't see private
 events" for Editors is about calendar sharing: someone invited to a private
 event sees it.
 
@@ -1288,8 +1434,9 @@ only way to cut off an existing event.
 
 > **Pre-release security requirement.** Before ANY public release, Coconut
 > needs a bulk **Stop sharing past events**: re-key every event that isn't
-> over and that the person is on, so removal really removes access. It is built
-> in step 7, with the re-share machinery that the Busy instance needs anyway.
+> over and that the person is on, so removal really removes access. It was
+> built in 7a as the person page's **Stop sharing** action (see the People
+> screens in section 3).
 
 Costs of this design:
 
@@ -1311,6 +1458,11 @@ entries. `Event::layer(me)` returns the event's first Owner in that case, and
 not on). `None` means **My calendar**.
 
 - My calendar holds this user's own events and one-off invites.
+- Since 7a, an owner who shared a live `Busy` with this user is also a layer,
+  with role Availability (which wins over any event-derived role). Its blocks
+  show only when the layer is shown; Show/Hide uses the same
+  `Settings.shown_calendars` entry and covers the blocks and any older layer
+  events from that owner.
 - A layer starts **hidden**. People > Shared with me lists each layer with the
   user's role on that owner's event that starts latest (decided 2026-12-10
   as "newest"; built in 6d, because events store no creation time; it replaced
@@ -1339,8 +1491,10 @@ Screens (step 7):
 - **No Shared tab in 1.0** (decided 2026-12-10). The root tabs are Home,
   Invites and People. People > Shared with me is the list of calendars shared
   with the user, and each is a layer in Home with Show/Hide. A shown
-  Availability layer shows "Busy" blocks in Home: times only, no titles, with
-  the owner's name in front like other layer rows. Screens 30 and 31 (a Shared
+  Availability layer shows "Busy" blocks in Home (built in 7a): times only,
+  no titles. The month row reads e.g. "9:30 AM Busy"; a Day row is titled
+  "Busy", with the owner's name as its subtitle, and has no flow, so no
+  chevron. Blocks are sorted with events: all-day first, then by start. Screens 30 and 31 (a Shared
   tab with a read-only month per person) are superseded and not built; an
   Editor on a layer can edit from Home anyway, so "read-only" no longer holds.
 
@@ -1397,7 +1551,7 @@ Four-role permissions (Gus, 2026-11-24; `ProposeTime` for Viewer added 2026-12-1
 | `Recurrence` | `recurrence`'s `frequency` and `until` |
 | `Attendee` | `attendees` (adding and removing attendees) |
 | `Link` | `link` |
-| `ProposeTime` | `time_proposals` (adding a proposal). Held by every role. Not wired until step 6e, where it serves invitees (Viewers included). For Availability it means a new-meeting request on the Busy instance (step 7), since they can't hold an event. Editor and Owner can already set the time. |
+| `ProposeTime` | `time_proposals` (adding a proposal). Held by every role. Not wired until step 6e, where it serves invitees (Viewers included). For Availability it means a new-meeting request, its own `MeetingRequest` instance (built in 7b), since they can't hold an event. Editor and Owner can already set the time. |
 | `Privacy` | `private` (hides the event from `calendar: true` entries; see Visibility) |
 | `Category` | `category` |
 | `Members` | Someone's role on an event (`SetAttendeeRole`). Owner only since 6c. People defaults are the user's own `Settings` and aren't gated by it. |
@@ -1419,10 +1573,12 @@ remove or demote an Owner. An Editor can't remove their own row (decided
 events need a role-change screen is open: no screen sends `SetAttendeeRole`
 yet (see section 6).
 
-Today an event is private only while everyone on it is an Owner:
-`SetPrivate(true)` is ignored while a non-Owner is on it. Decided 2026-12-10
-(step 7): private hides an event only from `calendar: true` entries, and
-explicitly invited attendees may be on a private event (see Visibility).
+Built in 7a (decided 2026-12-10): private hides an event only from
+`calendar: true` entries, and explicitly invited attendees may be on a
+private event. `SetPrivate(true)` is ignored while a non-Owner
+`calendar: true` entry is on the event (`may_be_private`), and whether an
+entry may hold the instance is `Event::may_hold` (see Visibility). Before 7a,
+an event was private only while everyone on it was an Owner.
 
 ### Who made each change
 
@@ -1585,6 +1741,19 @@ Done:
    keep Repeats and How Many Times?, and the role wording changes. No version
    bump.
 
+7a. Busy times, private-event rules and Stop sharing (committed `4a1062c`,
+   2026-12-10): the `Busy` contract (`CoconutBusyV7`, epochs), the Owner
+   device's reconciler, sharing and re-keying Busy for Availability defaults,
+   Availability layers in Shared with me and shown as "Busy" blocks in Home;
+   private hides only from layer entries (`may_hold`); the person page's
+   Stop sharing.
+7b. Meeting requests from Availability people (committed `3533865`,
+   2026-12-10): the `MeetingRequest` contract (`CoconutRequestV7`), the
+   Propose a Meeting form and Your requests on the shared page, and Invites'
+   Meeting requests with the Owner's Accept / Decline page.
+
+   7a and 7b are not yet hand-tested; Gus tests all of step 7 together.
+
 Left:
 
 6e. The one `CoconutEventV7` bump, at the start: the per-occurrence answers map
@@ -1592,15 +1761,7 @@ Left:
    `RespondOccurrence`, invitee time proposals (Viewers included) and Proposal
    review (UI: see 28, 29), with the drop rules for answers and proposals when
    an occurrence is cancelled, moved or pruned. The Availability flow is not
-   here: it needs step 7's Busy instance.
-7. Visibility: the `Busy` contract (new id, e.g. `CoconutBusyV7`), the Owner
-   device's reconciler, Availability layers shown as "Busy" blocks in Home, and
-   new-meeting requests from Availability members; the private-event rules
-   (private hides only from layer entries; invited attendees allowed); and the
-   bulk "Stop sharing past events", which is a **pre-release security
-   requirement**: it must exist before any public release. There is no Shared
-   tab (UI: 30 and 31 are superseded).
-
+   here: it was built in 7b.
 After the first pass: `SplitSeries` ("This and following"), the hide-list and
 block-sender screens, the History log (UI: see 23), notifications.
 
@@ -1789,6 +1950,31 @@ end of this section). The open questions in sections 2 and 4 still stand.
 
 **Still open**
 
+- **Step 7 risks and gaps (7a, 7b):**
+  - **`Timing` layout exposure.** `MeetingRequest` stores a `Timing`. If the
+    6e `CoconutEventV7` bump changes `Timing`'s layout, `MeetingRequest` needs
+    `CoconutRequestV8` at the same time, or old request instances fail to
+    decode at launch.
+  - **Reconciler in a page build.** It runs only when the Home root builds.
+    If chk rebuilds a hidden root tab only when it's shown again, Busy updates
+    wait until Home is visible. **Cross-device ping-pong:** two devices of
+    the same Owner that briefly hold different events (one hasn't synced an
+    event or a profile yet) undo each other's `Sync` on every rebuild until
+    they converge. It ends, but it's chatty.
+  - **Busy only grows.** Over events keep their blocks.
+  - **Double accept.** If `Answer` is lost after the event was made, the
+    request still shows as waiting, and a second Accept makes a second event.
+    Two Owner devices accepting at once can also make two events. Duplicates
+    are possible; lost events aren't.
+  - **Removed people can't withdraw requests.** Requests already sent stay
+    shared with the Owner and readable by both. They're hidden from the
+    Owner's views, but a removed person can't withdraw them, and a modified
+    client could keep creating new ones (hidden, but stored; no rate limit).
+  - **Stop sharing and removed people.** Stop sharing is on the person page,
+    so it can't reach someone already removed from People.
+  - **chk's 4-watch limit.** chk's tuple `Watcher` goes up to 4, and Home,
+    Day, People and Invites now use all 4, so a new list on those pages needs
+    another way to read it.
 - **Contacts filter gaps.** The fix is built (`ba4fa09`); three known gaps
   remain, listed under "Inviting people" in section 2. Testing waits until
   after step 7.
