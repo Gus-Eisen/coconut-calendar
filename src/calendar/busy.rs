@@ -77,17 +77,28 @@ impl Busy {
     /// This user's live epoch. A device may not list the instances made on this user's other
     /// devices, so it opens epoch 0, then the next one while the one it opened is retired. The
     /// location is `hash(epoch, signer)`, so every device signed in as the same user opens the
-    /// same instance for an epoch, as `Settings::open` does.
+    /// same instance for an epoch, as `Settings::open` does. An epoch this device already holds
+    /// is reused, not created again: `create` on an existing instance still wakes every
+    /// `Watch::list::<Busy>()`, so the page build that calls `reconcile` would rebuild forever.
     pub fn current(ctx: &mut Context) -> Instance<Busy> {
+        let me = ctx.air.me();
         let instances = ctx.air.instances::<Busy>();
-        let mut busy = instances.create(0);
+        let held = instances.list().into_values().filter_map(|busy| {
+            let epoch = {
+                let state = busy.pending();
+                (state.owner == me).then_some(state.epoch)
+            }?;
+            Some((epoch, busy))
+        }).collect::<BTreeMap<_, _>>();
+        let open = |epoch| held.get(&epoch).cloned().unwrap_or_else(|| instances.create(epoch));
+        let mut busy = open(0);
         loop {
             let next = {
                 let state = busy.pending();
                 state.epoch.checked_add(1).filter(|_| state.retired)
             };
             match next {
-                Some(epoch) => busy = instances.create(epoch),
+                Some(epoch) => busy = open(epoch),
                 None => return busy,
             }
         }
