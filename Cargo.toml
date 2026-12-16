@@ -14,17 +14,24 @@ iana-time-zone = "0.1.65"
 include_dir = "0.7.4"
 
 [package.metadata.piston.ios]
-team = "6DW6N89944"
-bundle_id = "com.guseisen.coconut.dev"
+team = "RYYG6X8WK7"
+bundle_id = "org.ramp.coconut"
 minimum_os = "17.0"
 info_plist = "ios/Info.plist"
+build_number = "1"
 
 [package.metadata.piston.developer]
-team = "6DW6N89944"
-identity = "028c91abcaf5f189cade6c92e0a81baba29caa05c88ed7aa5ce85b0cf353ede056"
+team = "RYYG6X8WK7"
+identity = "023c8a09189d12e0755e224a9e8a6af15b21186758aef12e65b0231757dd3bdee0"
 
 [package.metadata.piston.notifications]
 enabled = false
+
+[package.metadata.piston.testflight]
+app_id = "6848358596"
+version = "0.1.0"
+build_number = "1"
+state = "complete"
 
 [lib]
 name="main"
