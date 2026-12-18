@@ -1,4 +1,4 @@
-use chk::profiles::Profile;
+use chk::profiles::{Profile, ProfileAction};
 use chk::{
     Action, ActionItem, AvatarContent, AvatarPurpose, Bumper, Context, Display, Flow, FlowBuilder,
     Form, FormAction, FormComplete, FormItem, FormSubmit, FormValidState, Icons, ListItem, Offset,
@@ -21,9 +21,9 @@ use super::request::RequestScreen;
 /// last, while anything is hidden or blocked, a Hidden & blocked row opens that list.
 pub struct PeopleScreen;
 impl PeopleScreen {
-    /// This user comes first, marked "created this calendar", with no detail page: there's
-    /// nothing to change or remove. Everyone else follows by username. The header shows this
-    /// user's AIR name as a QR code, for Add Person's New contact on another device.
+    /// This user comes first, marked "created this calendar"; their page (`me`) renames them and
+    /// shares their AIR name. Everyone else follows by username. The header shows this user's
+    /// AIR name as a QR code, for Add Person's New contact on another device.
     pub fn root(settings: Instance<Settings>) -> Root {
         let watch = (
             Watch::list::<EventRecord>(), Watch::list::<Busy>(), Watch::contract(settings),
@@ -43,7 +43,10 @@ impl PeopleScreen {
                 people.sort_by_key(|(name, _, _, username)| (*name != me, username.clone()));
                 let rows = people.into_iter().map(|(name, role, avatar, username)| {
                     let (subtitle, flow) = match name == me {
-                        true => (format!("{} · created this calendar", role.label()), None),
+                        true => {
+                            let subtitle = format!("{} · created this calendar", role.label());
+                            (subtitle, Some(Self::me(settings.clone())))
+                        }
                         false => {
                             (role.on_yours().to_string(), Some(Self::detail(settings.clone(), name)))
                         }
@@ -88,13 +91,7 @@ impl PeopleScreen {
                     Flow::from_form(Self::add(ctx, theme, settings.clone()))
                 };
                 let add = Some(("Add Person".to_string(), Box::new(add) as Box<dyn FlowBuilder>));
-                let qr_code = |ctx: &mut Context, _theme: &Theme| {
-                    let page = PageType::display_qr_code(
-                        "My AirName", &ctx.air.me().to_string(), "Scan to add me on Coconut.",
-                        ctx.window.is_mobile,
-                    );
-                    Flow::new(vec![Page::Static(Box::new(page))])
-                };
+                let qr_code = |ctx: &mut Context, _theme: &Theme| Self::qr_code(ctx);
                 let header = Some((Icons::QrCode, Box::new(qr_code) as Box<dyn FlowBuilder>));
                 let mut lists = vec![Display::list(None, rows, None)];
                 if !shared.is_empty() {
@@ -173,8 +170,36 @@ impl PeopleScreen {
                 let items = vec![
                     Display::avatar(avatar, AvatarPurpose::None),
                     Display::table("Access", rows, Some(actions)),
-                    Self::air_name(name),
+                    Self::air_name(name, None),
                     Display::instructions(Self::sharing(role)),
+                ];
+                PageType::display(&username, items, None, Bumper::None, Offset::Start)
+            },
+        )])
+    }
+
+    /// This user's own page. Their name here is their chk profile's username, never a nickname,
+    /// so Rename changes the profile (`rename_me`). Their AIR name gets Display QR Code too, for
+    /// others to add them.
+    fn me(settings: Instance<Settings>) -> Flow {
+        Flow::new(vec![Page::watching(
+            (Watch::contract(settings), Watch::list::<Profile>()),
+            move |ctx: &mut Context, theme: &Theme, _: (Instance<Settings>, Vec<Instance<Profile>>)| {
+                let me = ctx.air.me();
+                let (avatar, username) = Self::profile(ctx, me);
+                let rows = vec![
+                    TableItem::new("Your role", Role::Owner.label()),
+                    TableItem::new("Calendar", "Created by you"),
+                ];
+                let rename = Flow::from_form(Self::rename_me(theme, &username));
+                let rename = vec![ActionItem::new(Action::flow(rename), "Rename", Icons::Edit)];
+                let items = vec![
+                    Display::avatar(avatar, AvatarPurpose::None),
+                    Display::table("You", rows, Some(rename)),
+                    Self::air_name(me, Some(Self::qr_code(ctx))),
+                    Display::instructions(
+                        "Give your AirName to someone so they can add you on Coconut.",
+                    ),
                 ];
                 PageType::display(&username, items, None, Bumper::None, Offset::Start)
             },
@@ -233,7 +258,7 @@ impl PeopleScreen {
                 let items = [
                     Some(Display::avatar(avatar, AvatarPurpose::None)),
                     Some(Display::table("Calendar", rows, Some(actions))), sent,
-                    Some(Self::air_name(owner)),
+                    Some(Self::air_name(owner, None)),
                     Some(Display::instructions(instructions)),
                 ];
                 let items = items.into_iter().flatten().collect();
@@ -335,11 +360,25 @@ impl PeopleScreen {
     }
 
     /// `name`'s whole AIR name, so a person page shows who they really are whatever they're
-    /// called here. A tap on Copy copies it, as on chk's own profile page.
-    fn air_name(name: Name) -> Display {
+    /// called here. A tap on Copy copies it, as on chk's own profile page. With `qr_code`, a
+    /// Display QR Code action opens it.
+    fn air_name(name: Name, qr_code: Option<Flow>) -> Display {
         let name = name.to_string();
         let copy = ActionItem::new_with_active(Action::copy(&name), "Copy", "Copied", Icons::Copy);
-        Display::cta("AirName", None, &name, vec![copy])
+        let qr_code = qr_code.map(|flow| {
+            ActionItem::new(Action::flow(flow), "Display QR Code", Icons::QrCode)
+        });
+        Display::cta("AirName", None, &name, [Some(copy), qr_code].into_iter().flatten().collect())
+    }
+
+    /// This user's AIR name as a QR code, for Add Person's New contact on another device. The
+    /// People header and this user's own page both open it.
+    fn qr_code(ctx: &mut Context) -> Flow {
+        let page = PageType::display_qr_code(
+            "My AirName", &ctx.air.me().to_string(), "Scan to add me on Coconut.",
+            ctx.window.is_mobile,
+        );
+        Flow::new(vec![Page::Static(Box::new(page))])
     }
 
     fn shown(shown: bool) -> &'static str { if shown { "Shown" } else { "Hidden" } }
@@ -522,6 +561,29 @@ impl PeopleScreen {
                     true => SettingsMessage::ClearNickname { name },
                     false => SettingsMessage::SetNickname { name, nickname: nickname.to_string() },
                 });
+            }
+            EventScreen::back()
+        }) as Box<dyn FormSubmit>;
+        Form::flow(theme, vec![input], None, None, submit)
+    }
+
+    /// Starts with `current`, this user's username. Saving a new name sends it to their chk
+    /// profile; saving `current` again sends nothing. An empty name is refused here, as chk's
+    /// own profile page does, since the profile itself accepts any string.
+    fn rename_me(theme: &Theme, current: &str) -> Form {
+        let current = current.to_string();
+        let input = FormItem::text_with_preset(
+            "Rename", &current, None,
+            |_ctx: &mut Context, value: String| match value.trim().is_empty() {
+                true => FormValidState::InvalidWithData("Name cannot be empty.".into()),
+                false => FormValidState::Valid,
+            },
+        );
+        let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
+            let [State::Text(username)] = states.as_slice() else { return EventScreen::back() };
+            let username = username.trim();
+            if username != current {
+                Profile::me(ctx).send(ProfileAction::ChangeUsername(username.to_string()));
             }
             EventScreen::back()
         }) as Box<dyn FormSubmit>;
