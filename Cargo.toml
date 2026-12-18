@@ -1,6 +1,6 @@
 [package]
 name = "coconut-calendar"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 
@@ -18,7 +18,7 @@ team = "RYYG6X8WK7"
 bundle_id = "org.ramp.coconut"
 minimum_os = "17.0"
 info_plist = "ios/Info.plist"
-build_number = "2"
+build_number = "3"
 
 [package.metadata.piston.developer]
 team = "RYYG6X8WK7"
@@ -29,8 +29,8 @@ enabled = false
 
 [package.metadata.piston.testflight]
 app_id = "6848358596"
-version = "0.1.1"
-build_number = "2"
+version = "0.1.2"
+build_number = "3"
 state = "complete"
 
 [lib]
