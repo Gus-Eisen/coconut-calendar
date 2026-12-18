@@ -18,7 +18,7 @@ team = "RYYG6X8WK7"
 bundle_id = "org.ramp.coconut"
 minimum_os = "17.0"
 info_plist = "ios/Info.plist"
-build_number = "4"
+build_number = "5"
 
 [package.metadata.piston.developer]
 team = "RYYG6X8WK7"
@@ -30,7 +30,7 @@ enabled = false
 [package.metadata.piston.testflight]
 app_id = "6848358596"
 version = "0.1.3"
-build_number = "4"
+build_number = "5"
 state = "complete"
 
 [lib]
