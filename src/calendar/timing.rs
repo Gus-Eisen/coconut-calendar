@@ -1,6 +1,9 @@
 use chk::{FormItem, State};
 use chrono::offset::LocalResult;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone,
+    Timelike, Utc,
+};
 use chrono_tz::Tz;
 use ramp::prism::air::Id;
 use serde::{Deserialize, Serialize};
@@ -61,8 +64,9 @@ impl Timing {
     }
 
     /// Reads a form's timing steps: First Day and Last Day, Date, Start Time and End Time (the
-    /// overnight rule; chosen from `TimeList`s in the new-event form, typed in the request
-    /// form), or Change time's typed Date, Start Time, End Date and End Time. A step's
+    /// overnight rule; typed in the request form), or Change time's typed Date, Start Time, End
+    /// Date and End Time. The new-event form doesn't use this: `DateScope` and `TimeList`
+    /// choose its date and times (`from_start`). A step's
     /// answer isn't checked again when an earlier one changes, so this makes the steps' checks
     /// again: `None` if any fails.
     pub fn from_states(states: &[State], time_zone: Tz) -> Option<Timing> {
@@ -190,6 +194,58 @@ impl Timing {
             LocalResult::Single(time) | LocalResult::Ambiguous(time, _) => Some(time.to_utc()),
             LocalResult::None => Self::instant(local.checked_add_signed(TimeDelta::hours(1))?, zone),
         }
+    }
+}
+
+/// Which dates the new-event form can start on, captured when the form is built so its labels and
+/// its decoding agree even if midnight or the time zone passes while it is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateScope {
+    /// The Day view's Create Event: exactly this day, with no Date step.
+    Day(NaiveDate),
+    /// The Month view's Create Event: a Date list from this day (today) through the last day of
+    /// the month view's 13 months.
+    Window(NaiveDate),
+}
+
+impl DateScope {
+    /// `day` for a Day view; otherwise a window starting today, read once here.
+    pub fn new(day: Option<NaiveDate>) -> DateScope {
+        day.map_or_else(|| DateScope::Window(Timing::today()), DateScope::Day)
+    }
+
+    /// The Date list, a single-choice page that opens on today; `None` for a Day view. chk can't
+    /// check it, and every choice is valid.
+    pub fn step(self) -> Option<FormItem> {
+        let DateScope::Window(first) = self else { return None };
+        let full = |date: NaiveDate| date.format("%A, %-d %B %Y").to_string();
+        let end = Self::end(first);
+        let rows: Vec<(String, String)> = first.iter_days().take_while(|date| *date < end)
+            .enumerate().map(|(index, date)| match index {
+                0 => ("Today".to_string(), full(date)),
+                1 => ("Tomorrow".to_string(), full(date)),
+                _ => (date.format("%a %-d %b %Y").to_string(), String::new()),
+            }).collect();
+        let rows = rows.iter().map(|(title, subtitle)| (title.as_str(), subtitle.as_str()));
+        Some(FormItem::enumerator("Date", rows.collect()))
+    }
+
+    /// Splits a form's timing steps into the start date and the steps after it: a Day view has
+    /// no Date step, a window starts with the chosen index. `None` if the index is past the list.
+    pub fn read(self, steps: &[State]) -> Option<(NaiveDate, &[State])> {
+        match (self, steps) {
+            (DateScope::Day(day), steps) => Some((day, steps)),
+            (DateScope::Window(first), [State::Enumerator(index), steps @ ..]) => {
+                let date = first.checked_add_days(Days::new(*index as u64))?;
+                (date < Self::end(first)).then_some((date, steps))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// The day after the window's last day: the month view's 13th month ends the window.
+    fn end(first: NaiveDate) -> NaiveDate {
+        first.with_day(1).unwrap() + Months::new(13)
     }
 }
 

@@ -5,29 +5,29 @@ use chk::{
 use chrono::NaiveDate;
 use ramp::prism::air::Instance;
 
-use std::rc::Rc;
-
-use crate::{Event, EventRecord, Settings, TimeList, Timing};
+use crate::{DateScope, Event, EventRecord, Settings, TimeList, Timing};
 
 use super::DayScreen;
-use super::schedule::{ChangeRepeat, ChangeTime, FormTimes};
+use super::schedule::{ChangeRepeat, ChangeTime};
 
 pub struct NewEvent;
 impl NewEvent {
     /// The Regular form: a timed event with no repeat, opened straight from Create Event, so
     /// Back and Done go to the page it was opened from (the month, or a Day view). From a Day
-    /// view, `day` is that day: the form skips Date and starts on it. All-day and repeating
-    /// events come from Change time and Change repeat after saving.
+    /// view, `day` is that day: the form skips Date and starts on it. From the month, Date is a
+    /// list from today, read once here and used by the review, save and submit. All-day and
+    /// repeating events come from Change time and Change repeat after saving.
     pub fn form(theme: &Theme, settings: Instance<Settings>, day: Option<NaiveDate>, width: f32) -> Form {
+        let dates = DateScope::new(day);
         let review_theme = theme.clone();
-        let review = move |states: &Vec<State>| match Event::from_states(states, day) {
+        let review = move |states: &Vec<State>| match Event::from_states(states, dates) {
             Some(event) => Self::review(&event, &review_theme, width),
             None => vec![Display::instructions("Go back and check the dates and times.")],
         };
 
         // Continue saves nothing when the steps fail their checks, and this says so.
         let success = move |states: Vec<State>| {
-            let Some(event) = Event::from_states(&states, day) else {
+            let Some(event) = Event::from_states(&states, dates) else {
                 return (Icons::Error, "Event not saved.".to_string());
             };
             let Timing::Timed { time_zone, .. } = *event.timing() else { unreachable!() };
@@ -39,7 +39,7 @@ impl NewEvent {
         };
 
         let mut timing = vec![TimeList::Start.step(), TimeList::End.step()];
-        if day.is_none() { timing.insert(0, FormTimes::date_step("Date", Rc::default())); }
+        if let Some(date) = dates.step() { timing.insert(0, date); }
 
         // chk cuts long titles short, so the review has a short title.
         let review = Review::new("New Event Review", review);
@@ -47,7 +47,7 @@ impl NewEvent {
 
         // Submit makes the event's own instance and shares it with the People tab's defaults.
         let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
-            if let Some(event) = Event::from_states(states, day) {
+            if let Some(event) = Event::from_states(states, dates) {
                 EventRecord::create(ctx, &settings, event);
             }
             FormComplete::None

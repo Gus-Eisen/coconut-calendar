@@ -187,31 +187,21 @@ impl Event {
         }
     }
 
-    /// Reads a new-event form. It reads any timing steps and, for repeating events, the two
-    /// repeat steps after them; the Regular form has no repeat. All end with Location, Info
-    /// and Link. Timed events use the device's time zone. The category is always `Personal`;
-    /// Change category edits it afterwards. With `day` (the Day view's Create Event), the form
-    /// skipped Date / First Day and the event starts on `day`. `None` if the timing steps fail
-    /// their checks (see `Timing::from_states`).
-    pub fn from_states(states: &[State], day: Option<NaiveDate>) -> Option<Event> {
+    /// Reads the Regular new-event form: Title, then the Date list (none from a Day view), the
+    /// Start Time and End Time lists, and Location, Info and Link. It never repeats. Timed events
+    /// use the device's time zone. The category is always `Personal`; Change category edits it
+    /// afterwards. `dates` is the one the form was built with, so the Date index means the same
+    /// day it was shown as. `None` if the Date index or the timing fails its checks (see
+    /// `Timing::from_start`).
+    pub fn from_states(states: &[State], dates: DateScope) -> Option<Event> {
         let [
             State::Text(title), steps @ .., State::Text(location), State::Text(info),
             State::Text(link),
         ] = states else {
             unreachable!()
         };
-        let (timing, repeat) = match steps {
-            // The Regular form's two time lists end in Enumerators too, but they aren't a repeat.
-            [State::Number(_), State::Enumerator(_), State::Enumerator(_)]
-            | [State::Enumerator(_), State::Enumerator(_)] => (steps, &[][..]),
-            [timing @ .., State::Enumerator(_), _] => steps.split_at(timing.len()),
-            timing => (timing, &[][..]),
-        };
-        let timing = match day {
-            Some(day) => Timing::from_start(day, timing, Timing::device_zone()),
-            None => Timing::from_states(timing, Timing::device_zone()),
-        }?;
-        let start = timing.start_date();
+        let (day, times) = dates.read(steps)?;
+        let timing = Timing::from_start(day, times, Timing::device_zone())?;
         Some(Event {
             title: title.trim().to_string(),
             timing,
@@ -220,8 +210,7 @@ impl Event {
             attendees: vec![],
             // The Link step checked it, so it's never `Err` here.
             link: Self::web_link(link).ok().flatten(),
-            recurrence: (!repeat.is_empty()).then(|| Recurrence::from_states(repeat, start))
-                .flatten(),
+            recurrence: None,
             category: Category::Personal,
             time_proposals: vec![],
             occurrence_responses: BTreeMap::new(),
