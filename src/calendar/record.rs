@@ -1,8 +1,7 @@
-use chk::Context;
-use chk::profiles::Profile;
+use chk::profile::Profile;
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
-use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
+use ramp::prism::air::{Air, Contract, Id, Instance, Metadata, Name};
 use serde::{Deserialize, Serialize};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,14 +75,14 @@ pub struct EventRecord {
 impl EventRecord {
     /// Makes a new event this user owns. Everyone in the People tab's defaults who may hold it
     /// (`Event::may_hold`) is on it with their default role, and it's shared with them.
-    pub fn create(ctx: &mut Context, settings: &Instance<Settings>, event: Event) -> Instance<EventRecord> {
-        Self::create_with(ctx, settings, event, vec![])
+    pub fn create(air: &Air, settings: &Instance<Settings>, event: Event) -> Instance<EventRecord> {
+        Self::create_with(air, settings, event, vec![])
     }
 
     /// `create`, with `extra` entries after the defaults, each kept only if it may hold the
     /// event and isn't this user. An accepted meeting request adds its requester this way.
-    pub fn create_with(ctx: &mut Context, settings: &Instance<Settings>, event: Event, extra: Vec<Attendee>) -> Instance<EventRecord> {
-        let me = ctx.air.me();
+    pub fn create_with(air: &Air, settings: &Instance<Settings>, event: Event, extra: Vec<Attendee>) -> Instance<EventRecord> {
+        let me = air.me();
         let owner =
             Attendee { name: me, role: Role::Owner, response: Response::Accepted, calendar: false };
         let defaults = settings.pending().defaults().clone();
@@ -95,7 +94,7 @@ impl EventRecord {
             .chain(extra.into_iter().filter(|attendee| attendee.name != me))
             .filter(|attendee| event.may_hold(attendee));
         let attendees = [owner].into_iter().chain(invited).collect();
-        Self::open(ctx, Event { attendees, created: Utc::now().timestamp(), ..event }, None).1
+        Self::open(air, Event { attendees, created: Utc::now().timestamp(), ..event }, None).1
     }
 
     /// Takes `name` off the event. If the event is over, it just drops them. Otherwise it
@@ -103,13 +102,13 @@ impl EventRecord {
     /// list unchanged, shared with everyone left; then the old one is marked replaced (by the
     /// new `EventId` only, never its location). An Owner can't be removed, and nothing happens
     /// unless this user may manage attendees, so no instance is made that `apply` would ignore.
-    pub fn remove_attendee(ctx: &mut Context, record: &mut Instance<EventRecord>, name: Name) {
+    pub fn remove_attendee(air: &Air, record: &mut Instance<EventRecord>, name: Name) {
         let (old, event) = {
             let state = record.pending();
             if state.replaced_by.is_some() || state.event.deleted { return; }
             (state.id, state.event.clone())
         };
-        let me = ctx.air.me();
+        let me = air.me();
         let manager = event.allows(me, &[Action::Attendee]);
         // An Editor leaves by hiding the layer or declining, not by removing their own row.
         if !manager || name == me || event.role(name).is_none_or(|role| role == Role::Owner) {
@@ -121,7 +120,7 @@ impl EventRecord {
         }
         let attendees = event.attendees.iter().copied()
             .filter(|attendee| attendee.name != name).collect();
-        let (by, _) = Self::open(ctx, Event { attendees, ..event }, Some(old));
+        let (by, _) = Self::open(air, Event { attendees, ..event }, Some(old));
         record.send(EventMessage::MarkReplaced { by });
     }
 
@@ -135,9 +134,9 @@ impl EventRecord {
     /// attendees' answers for the occurrence become their answers to the new event, and its
     /// open proposals become proposals for the whole new event, with their approvals.
     pub fn detach_occurrence(
-        ctx: &mut Context, series: &mut Instance<EventRecord>, date: NaiveDate, invitees: &[Name],
+        air: &Air, series: &mut Instance<EventRecord>, date: NaiveDate, invitees: &[Name],
     ) -> Option<Instance<EventRecord>> {
-        let me = ctx.air.me();
+        let me = air.me();
         let event = {
             let state = series.pending();
             if state.replaced_by.is_some() || state.event.deleted { return None; }
@@ -166,7 +165,7 @@ impl EventRecord {
         }
         if single.attendees.len() == before { return None; }
         // Not a re-key: with `replaces` set, the new event would hide the whole series.
-        let (by, record) = Self::open(ctx, single, None);
+        let (by, record) = Self::open(air, single, None);
         series.send(EventMessage::DetachOccurrence { date, by });
         Some(record)
     }
@@ -181,8 +180,8 @@ impl EventRecord {
     /// zero times. Sends nothing unless this user may change the repeat and everything
     /// `changes` sets (`Delete` when deleting), `changes` sets something, and its new time
     /// still fits the rule.
-    pub fn split_series(ctx: &mut Context, series: &mut Instance<EventRecord>, from: NaiveDate, changes: Option<Override>) {
-        let me = ctx.air.me();
+    pub fn split_series(air: &Air, series: &mut Instance<EventRecord>, from: NaiveDate, changes: Option<Override>) {
+        let me = air.me();
         let event = {
             let state = series.pending();
             if state.replaced_by.is_some() || state.event.deleted { return; }
@@ -230,7 +229,7 @@ impl EventRecord {
             .map(|rule| std::mem::take(rule.exceptions_mut())).unwrap_or_default();
         let answers = std::mem::take(&mut tail.occurrence_responses);
         tail.created = Utc::now().timestamp();
-        let (_, mut record) = Self::open(ctx, tail, None);
+        let (_, mut record) = Self::open(air, tail, None);
         for (date, exception) in exceptions {
             record.send(match exception {
                 Exception::Cancelled => EventMessage::CancelOccurrence { date },
@@ -252,10 +251,10 @@ impl EventRecord {
     /// user may manage attendees, each through `remove_attendee`. Past events are left alone.
     /// Returns how many. They keep anything they already saw. People's Remove and its change to
     /// Availability call it.
-    pub fn stop_sharing(ctx: &mut Context, name: Name) -> usize {
-        let (me, now) = (ctx.air.me(), Utc::now());
+    pub fn stop_sharing(air: &Air, name: Name) -> usize {
+        let (me, now) = (air.me(), Utc::now());
         let mut count = 0;
-        for mut record in ctx.air.instances::<EventRecord>().list().into_values() {
+        for mut record in air.instances::<EventRecord>().list().into_values() {
             let removable = {
                 let state = record.pending();
                 let event = &state.event;
@@ -264,7 +263,7 @@ impl EventRecord {
                     && event.allows(me, &[Action::Attendee])
             };
             if removable {
-                Self::remove_attendee(ctx, &mut record, name);
+                Self::remove_attendee(air, &mut record, name);
                 count += 1;
             }
         }
@@ -283,14 +282,14 @@ impl EventRecord {
     /// Makes an instance holding `event` and shares it with everyone on its role list who may
     /// hold it (`Event::may_hold`), except this user: AIR panics if an instance is shared with
     /// its own identity.
-    fn open(ctx: &mut Context, event: Event, replaces: Option<EventId>) -> (EventId, Instance<EventRecord>) {
-        let (me, id) = (ctx.air.me(), EventId::random());
+    fn open(air: &Air, event: Event, replaces: Option<EventId>) -> (EventId, Instance<EventRecord>) {
+        let (me, id) = (air.me(), EventId::random());
         let names = event.attendees.iter()
             .filter(|attendee| attendee.name != me && event.may_hold(attendee))
             .map(|attendee| attendee.name)
             .collect::<BTreeSet<_>>();
         let init = EventInit { id, event: Box::new(event), replaces };
-        let record = ctx.air.instances::<EventRecord>().create(init);
+        let record = air.instances::<EventRecord>().create(init);
         for name in names { record.share(name); }
         (id, record)
     }
@@ -590,33 +589,33 @@ pub struct Agenda {
 }
 
 impl Agenda {
-    /// Keeps each of `records` that isn't deleted or replaced and passes the contacts-only
-    /// filter: made by this user or a contact (someone with a profile on this device, or in
-    /// the People tab's defaults), or by someone on the role list of a held event, with the
-    /// same Owners, that this user or a contact made. It must also not be hidden in `settings`
-    /// or in a shared calendar (`Event::layer`) this user hasn't turned on. The second rule
-    /// covers an Editor's detached occurrence or re-key, and only events that pass the first
-    /// rule vouch for anyone, so trust doesn't chain. A record that says it replaces
-    /// another counts only if it keeps the old event's Owners and whoever made it could manage
-    /// the old event's attendees; one that fails is ignored and the old one stays. If the old
-    /// one isn't held here, there's nothing to replace and it shows as an event of its own.
+    /// Keeps each event record `air` holds that isn't deleted or replaced and passes the
+    /// contacts-only filter: made by this user or a contact (someone with a chk `Profile`
+    /// record on this device, or in the People tab's defaults), or by someone on the role list
+    /// of a held event, with the same Owners, that this user or a contact made. It must also
+    /// not be hidden in `settings` or in a shared calendar (`Event::layer`) this user hasn't
+    /// turned on. The second rule covers an Editor's detached occurrence or re-key, and only
+    /// events that pass the first rule vouch for anyone, so trust doesn't chain. A record that
+    /// says it replaces another counts only if it keeps the old event's Owners and whoever
+    /// made it could manage the old event's attendees; one that fails is ignored and the old
+    /// one stays. If the old one isn't held here, there's nothing to replace and it shows as an
+    /// event of its own.
     ///
-    /// From `busy`, it keeps each contact's newest epoch that isn't retired, unless they're a
-    /// hidden sender. Each such owner is a layer with the Availability role, whatever their
-    /// events say, and their blocks show while that layer is turned on, except a block for an
-    /// event kept here that this user hasn't declined.
-    pub fn new(
-        ctx: &mut Context, records: Vec<Instance<EventRecord>>, busy: Vec<Instance<Busy>>,
-        settings: &Instance<Settings>,
-    ) -> Agenda {
-        let me = ctx.air.me();
+    /// From the `Busy` instances `air` holds, it keeps each contact's newest epoch that isn't
+    /// retired, unless they're a hidden sender. Each such owner is a layer with the
+    /// Availability role, whatever their events say, and their blocks show while that layer is
+    /// turned on, except a block for an event kept here that this user hasn't declined.
+    pub fn new(air: &Air, settings: &Instance<Settings>) -> Agenda {
+        let me = air.me();
+        let records = air.instances::<EventRecord>().list().into_values();
+        let busy = air.instances::<Busy>().list().into_values().collect::<Vec<_>>();
         let settings = settings.pending();
-        let contacts = ctx.air.instances::<Profile>().list().into_values()
-            .filter_map(|profile| profile.pending().name)
+        let contacts = air.instances::<Profile>().list().into_values()
+            .map(|profile| profile.pending().name)
             .chain(settings.defaults().keys().copied())
             .chain([me])
             .collect::<BTreeSet<_>>();
-        let states = records.into_iter().map(|record| {
+        let states = records.map(|record| {
             let state = record.pending().clone();
             (record, state)
         }).collect::<Vec<_>>();
@@ -694,8 +693,8 @@ impl Agenda {
 
     /// `owner`'s busy times as `new` picks them: their newest epoch that isn't retired. `None`
     /// if this user holds none. A meeting request checks its time against it.
-    pub fn live_busy(ctx: &mut Context, owner: Name) -> Option<Busy> {
-        ctx.air.instances::<Busy>().list().into_values()
+    pub fn live_busy(air: &Air, owner: Name) -> Option<Busy> {
+        air.instances::<Busy>().list().into_values()
             .map(|busy| busy.pending().clone())
             .filter(|busy| busy.owner() == owner && !busy.retired())
             .max_by_key(Busy::epoch)

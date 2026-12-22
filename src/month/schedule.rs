@@ -1,17 +1,14 @@
-use chk::{
-    Context, Display, Flow, Form, FormComplete, FormItem, FormSubmit, FormValidState, Icons,
-    NumberVariant, Review, State, Success, TableItem, Theme,
-};
+use chk::{Activity, Context, Display, Get, Outcome, Value};
+use chk::air::Instance;
 use chrono::{NaiveDate, NaiveTime};
 use chrono_tz::Tz;
-use ramp::prism::air::Instance;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::{Event, EventMessage, EventRecord, Override, Recurrence, Repeat, Timing};
 
-use super::{DayScreen, EventScreen};
+use super::EventScreen;
 use super::detail::Scope;
 
 /// Change time: a Timed / All-day picker, then that kind's steps and a Current / New review.
@@ -21,8 +18,9 @@ impl ChangeTime {
     /// For the whole series, the times are the first occurrence's, and its start can't move
     /// past the repeat's Until. One occurrence starts from its own times and can move to any
     /// date the form allows, even past Until. This and following events starts from the
-    /// series' times on that date, also up to Until.
-    pub fn picker(theme: &Theme, record: Instance<EventRecord>, series: &Event, scope: Scope) -> Form {
+    /// series' times on that date, also up to Until. Picking a kind replaces the picker with
+    /// its steps, so Back from them returns to the detail page.
+    pub fn picker(record: Instance<EventRecord>, series: &Event, scope: Scope) -> Activity {
         let until = series.recurrence().and_then(Recurrence::until);
         let (current, latest) = match scope {
             Scope::Series => (*series.timing(), until),
@@ -31,39 +29,28 @@ impl ChangeTime {
                 (series.series_timing(date).unwrap_or(*series.timing()), until)
             }
         };
-        let series_now = series.clone();
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
-            let [State::Enumerator(index)] = states.as_slice() else { unreachable!() };
-            let (index, record, series) = (*index, record.clone(), series_now.clone());
-            FormComplete::Return(Box::new(move |ctx: &mut Context, theme: &Theme| {
-                let times = FormTimes { latest, ..FormTimes::default() };
-                let times = Rc::new(RefCell::new(times));
-                let edit = Edit { record: record.clone(), series: series.clone(), scope, current };
-                // Timed steps use the event's own zone; an all-day event has none, so it becomes
-                // timed in the device's. The step titles don't name the zone (chk cuts long
-                // titles short); the review does.
-                let zone = match current {
-                    Timing::Timed { time_zone, .. } => time_zone,
-                    Timing::AllDay { .. } => Timing::device_zone(),
-                };
-                let steps = Self::steps(index == 0, times, zone);
-                let form = Self::flow(theme, edit, zone, steps, ctx.window.area().size.0);
-                Flow::from_form(form).build(ctx, theme)(ctx, theme)
-            }))
-        }) as Box<dyn FormSubmit>;
-
         let now = format!("Now: {}", EventScreen::when(&current, Timing::device_zone()));
         let kinds = vec![("Timed", now.as_str()), ("All-day", "Whole days, no times")];
-        Form::flow(theme, vec![FormItem::enumerator("Timing", kinds)], None, None, submit)
+        let (series, gets) = (series.clone(), vec![Get::choice("Timing", kinds)]);
+        Activity::collect("Change Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+            let edit = Edit { record: record.clone(), series: series.clone(), scope, current };
+            // Timed steps use the event's own zone; an all-day event has none, so it becomes
+            // timed in the device's. The review names the zone.
+            let zone = match current {
+                Timing::Timed { time_zone, .. } => time_zone,
+                Timing::AllDay { .. } => Timing::device_zone(),
+            };
+            Ok(Outcome::Open(Self::flow(edit, zone, values[0].choice() == 0, latest)))
+        })
     }
 
     /// Propose new time, for anyone who may propose (`Action::ProposeTime`): the same steps as
     /// Change time for the event's kind, with no Timed / All-day picker, then a Current /
-    /// Proposed review and Success. Timed steps use the event's own zone. For the whole series
-    /// the start can't move past the repeat's Until. Submit sends `ProposeTime` unless the
-    /// steps fail their checks or the time is unchanged; the event changes only once everyone
-    /// with a say agrees.
-    pub fn proposal(theme: &Theme, mut record: Instance<EventRecord>, series: &Event, scope: Scope, width: f32) -> Form {
+    /// Proposed review and a confirmation. Timed steps use the event's own zone. For the whole
+    /// series the start can't move past the repeat's Until. Steps that fail their checks, or
+    /// the current time, stay on the last step with the reason. Continue sends `ProposeTime`;
+    /// the event changes only once everyone with a say agrees.
+    pub fn proposal(record: Instance<EventRecord>, series: &Event, scope: Scope) -> Activity {
         let (current, latest, occurrence) = match scope {
             // Propose new time never offers This and following events.
             Scope::Series | Scope::Following(_) => {
@@ -78,87 +65,63 @@ impl ChangeTime {
             Timing::Timed { time_zone, .. } => (true, time_zone),
             Timing::AllDay { .. } => (false, Timing::device_zone()),
         };
-        let review_theme = theme.clone();
-        let review = move |states: &Vec<State>| {
-            let proposed = match Timing::from_states(states, zone) {
-                None => return vec![Display::instructions("Go back and check the dates and times.")],
-                Some(timing) if timing == current => {
-                    let message = "That's the current time. Go back and pick a new one.";
-                    return vec![Display::instructions(message)];
-                }
-                Some(timing) => timing,
+        let steps = Self::steps(timed, times, zone);
+        Activity::collect("Propose Time", steps, None, move |_ctx: &Context, values: &[Value]| {
+            let timing = Timing::from_values(values, zone)
+                .ok_or_else(|| "Go back and check the dates and times.".to_string())?;
+            if timing == current { return Err("That's the current time. Pick a new one.".into()); }
+            let tables = vec![Self::table("Current", &current), Self::table("Proposed", &timing)];
+            let record = record.clone();
+            let propose = move |_ctx: &Context| {
+                record.clone().send(EventMessage::ProposeTime { occurrence, timing });
+                Ok(EventScreen::done("Time Proposed", "New time proposed"))
             };
-            let table = |label: &str, timing: &Timing| {
-                Self::table(label, timing, &review_theme, width)
-            };
-            vec![table("Current", &current), table("Proposed", &proposed)]
-        };
-        // The success page gets no `Context`, so submit tells it whether it sent.
-        let sent = Rc::new(Cell::new(false));
-        let sending = sent.clone();
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
-            let timing = Timing::from_states(states, zone).filter(|timing| *timing != current);
-            if let Some(timing) = timing {
-                record.send(EventMessage::ProposeTime { occurrence, timing });
-            }
-            sending.set(timing.is_some());
-            FormComplete::None
-        }) as Box<dyn FormSubmit>;
-        let success = move |_states: Vec<State>| match sent.get() {
-            true => (Icons::Checkmark, "New time proposed".to_string()),
-            false => (Icons::Error, "Time not proposed.".to_string()),
-        };
-        let review = Review::new("Propose Time Review", review);
-        let success = Success::new("Time Proposed", success);
-        Form::flow(theme, Self::steps(timed, times, zone), Some(review), Some(success), submit)
+            Ok(Outcome::Next(EventScreen::review("Propose Time Review", tables, propose)))
+        })
     }
 
-    /// Continue sends `set_timing` (whole series) or `change_occurrence` (one occurrence), or
-    /// splits the series (`EventRecord::split_series`) for this and following events, unless
-    /// nothing changed, then goes back to the detail page. A whole-series or following review
-    /// warns about single changes the new time drops. If the steps fail their checks, the review
-    /// says to go back and Continue does nothing: the review is the last page, so chk stays.
-    fn flow(theme: &Theme, edit: Edit, zone: Tz, steps: Vec<FormItem>, width: f32) -> Form {
-        let Edit { mut record, series, scope, current } = edit;
-        let review_theme = theme.clone();
-        let review = move |states: &Vec<State>| {
-            let Some(new) = Timing::from_states(states, zone) else {
-                return vec![Display::instructions("Go back and check the dates and times.")];
-            };
+    /// Steps that fail their checks stay on the last step with the reason. Continue sends
+    /// `set_timing` (whole series) or `change_occurrence` (one occurrence), or splits the
+    /// series (`EventRecord::split_series`) for this and following events, unless nothing
+    /// changed, then goes back to the detail page. A whole-series or following review warns
+    /// about single changes the new time drops.
+    fn flow(edit: Edit, zone: Tz, timed: bool, latest: Option<NaiveDate>) -> Activity {
+        let times = Rc::new(RefCell::new(FormTimes { latest, ..FormTimes::default() }));
+        let steps = Self::steps(timed, times, zone);
+        Activity::collect("Change Time", steps, None, move |_ctx: &Context, values: &[Value]| {
+            let Edit { record, series, scope, current } = edit.clone();
+            let timing = Timing::from_values(values, zone)
+                .ok_or_else(|| "Go back and check the dates and times.".to_string())?;
             let dropped = match scope {
-                Scope::Series => series.dropped_by_timing(&new),
+                Scope::Series => series.dropped_by_timing(&timing),
                 Scope::Occurrence(_) => 0,
                 Scope::Following(date) => {
-                    series.split(date).map_or(0, |(_, rest)| rest.dropped_by_timing(&new))
+                    series.split(date).map_or(0, |(_, rest)| rest.dropped_by_timing(&timing))
                 }
             };
-            let table = |label: &str, timing: &Timing| {
-                Self::table(label, timing, &review_theme, width)
+            let displays = [Self::table("Current", &current), Self::table("New", &timing)]
+                .into_iter().chain(ChangeRepeat::warning(dropped)).collect();
+            let change = move |ctx: &Context| {
+                let mut record = record.clone();
+                match scope {
+                    _ if timing == current => {}
+                    Scope::Series => { record.send(EventMessage::SetTiming { timing }); }
+                    Scope::Occurrence(date) => {
+                        EventScreen::change(&mut record, date, |changes, series| {
+                            changes.set_timing(timing, series.series_timing(date))
+                        })
+                    }
+                    Scope::Following(date) => {
+                        // `current` is the series' time on `date`.
+                        let mut changes = Override::default();
+                        changes.set_timing(timing, Some(current));
+                        EventRecord::split_series(&ctx.air(), &mut record, date, Some(changes));
+                    }
+                }
+                Ok(Outcome::Back(1))
             };
-            [table("Current", &current), table("New", &new)].into_iter()
-                .chain(ChangeRepeat::warning(dropped))
-                .collect()
-        };
-        let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
-            let Some(timing) = Timing::from_states(states, zone) else { return FormComplete::None };
-            match scope {
-                _ if timing == current => {}
-                Scope::Series => { record.send(EventMessage::SetTiming { timing }); }
-                Scope::Occurrence(date) => {
-                    EventScreen::change(&mut record, date, |changes, series| {
-                        changes.set_timing(timing, series.series_timing(date))
-                    })
-                }
-                Scope::Following(date) => {
-                    // `current` is the series' time on `date`.
-                    let mut changes = Override::default();
-                    changes.set_timing(timing, Some(current));
-                    EventRecord::split_series(ctx, &mut record, date, Some(changes));
-                }
-            }
-            EventScreen::back()
-        }) as Box<dyn FormSubmit>;
-        Form::flow(theme, steps, Some(Review::new("Change Time Review", review)), None, submit)
+            Ok(Outcome::Next(EventScreen::review("Change Time Review", displays, change)))
+        })
     }
 
     /// How a timing reads in a review. Timed rows name the zone their times are in; all-day
@@ -170,7 +133,7 @@ impl ChangeTime {
                 ("Last day", last_day.format("%-d %b %Y").to_string()),
             ],
             Timing::Timed { time_zone, .. } => {
-                // Stored timings and `Timing::from_states`' are valid, so `in_zone` can't panic.
+                // Stored timings and `Timing::from_values`' are valid, so `in_zone` can't panic.
                 let (start, end) = timing.in_zone(time_zone).unwrap();
                 let date_time = |value: chrono::NaiveDateTime| {
                     format!("{}, {}", value.format("%-d %b %Y"), Timing::format_time(value.time()))
@@ -186,27 +149,23 @@ impl ChangeTime {
 
     /// The timing steps for one kind: Date, Start Time, End Date and End Time in `zone` when
     /// `timed`, else First Day and Last Day.
-    fn steps(timed: bool, times: Rc<RefCell<FormTimes>>, zone: Tz) -> Vec<FormItem> {
+    fn steps(timed: bool, times: Rc<RefCell<FormTimes>>, zone: Tz) -> Vec<Get> {
         match timed {
             true => vec![
-                FormTimes::date_step("Date", times.clone()),
+                FormTimes::date_step("Date (DD-MM)", times.clone()),
                 FormTimes::start_step("Start Time", times.clone()),
-                FormTimes::end_date_step("End Date", times.clone()),
+                FormTimes::end_date_step("End Date (DD-MM)", times.clone()),
                 FormTimes::end_time_step(times, zone),
             ],
             false => vec![
-                FormTimes::date_step("First Day", times.clone()),
-                FormTimes::end_date_step("Last Day", times),
+                FormTimes::date_step("First Day (DD-MM)", times.clone()),
+                FormTimes::end_date_step("Last Day (DD-MM)", times),
             ],
         }
     }
 
-    /// Values are cut to fit a window `width` wide.
-    fn table(label: &str, timing: &Timing, theme: &Theme, width: f32) -> Display {
-        let rows = Self::rows(timing).into_iter().map(|(label, value)| {
-            TableItem::new(label, &DayScreen::fit_label(theme, width, &value, true))
-        }).collect();
-        Display::table(label, rows, None)
+    fn table(label: &str, timing: &Timing) -> Display {
+        EventScreen::table(label, Self::rows(timing), vec![])
     }
 }
 
@@ -215,55 +174,49 @@ impl ChangeTime {
 /// above 1 or an old until date.
 pub struct ChangeRepeat;
 impl ChangeRepeat {
-    pub fn form(theme: &Theme, mut record: Instance<EventRecord>, event: &Event, width: f32) -> Form {
+    pub fn activity(record: Instance<EventRecord>, event: &Event) -> Activity {
         // Compared without exceptions, as the form's rule never has any.
         let current = event.recurrence().map(Recurrence::rule);
-        let start = event.timing().start_date();
-
-        let (review_current, series) = (current.clone(), event.clone());
-        let review_theme = theme.clone();
-        let review = move |states: &Vec<State>| {
-            let new = Recurrence::from_states(states, start);
-            let dropped = match new == review_current {
+        let (start, series) = (event.timing().start_date(), event.clone());
+        let steps = FormTimes::repeat_steps();
+        Activity::collect("Change Repeat", steps, None, move |_ctx: &Context, values: &[Value]| {
+            let new = Recurrence::from_values(values, start);
+            let dropped = match new == current {
                 true => 0,
                 false => series.dropped(series.timing(), new.as_ref()),
             };
-            [
-                Self::table("Current", review_current.as_ref(), start, &review_theme, width),
-                Self::table("New", new.as_ref(), start, &review_theme, width),
-            ].into_iter().chain(Self::warning(dropped)).collect()
-        };
-        let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
-            let new = Recurrence::from_states(states, start);
-            if new != current { record.send(EventMessage::SetRecurrence { recurrence: new }); }
-            EventScreen::back()
-        }) as Box<dyn FormSubmit>;
-        let steps = FormTimes::repeat_steps(true);
-        Form::flow(theme, steps, Some(Review::new("Change Repeat Review", review)), None, submit)
+            let displays = [
+                Self::table("Current", current.as_ref(), start), Self::table("New", new.as_ref(), start),
+            ].into_iter().chain(Self::warning(dropped)).collect();
+            let (record, current) = (record.clone(), current.clone());
+            let change = move |_ctx: &Context| {
+                if new != current {
+                    record.clone().send(EventMessage::SetRecurrence { recurrence: new.clone() });
+                }
+                Ok(Outcome::Back(1))
+            };
+            Ok(Outcome::Next(EventScreen::review("Change Repeat Review", displays, change)))
+        })
     }
 
     /// The line a whole-series review shows when the change drops single changes; Change time
     /// uses it too.
     fn warning(dropped: usize) -> Option<Display> {
         let plural = if dropped == 1 { "" } else { "s" };
-        let message = format!("{dropped} single change{plural} will be removed.");
-        (dropped > 0).then(|| Display::instructions(&message))
+        (dropped > 0).then(|| Display::text(format!("{dropped} single change{plural} will be removed.")))
     }
 
     /// A review's repeat table: "Doesn't repeat" when there's no rule.
-    fn table(label: &str, recurrence: Option<&Recurrence>, start: NaiveDate, theme: &Theme, width: f32) -> Display {
+    fn table(label: &str, recurrence: Option<&Recurrence>, start: NaiveDate) -> Display {
         let rows = match recurrence {
             Some(recurrence) => Self::rows(recurrence, start),
             None => vec![("Repeats", "Doesn't repeat".into())],
         };
-        let rows = rows.into_iter().map(|(label, value)| {
-            TableItem::new(label, &DayScreen::fit_label(theme, width, &value, true))
-        }).collect();
-        Display::table(label, rows, None)
+        EventScreen::table(label, rows, vec![])
     }
 
     /// Repeats, On, First (only when it isn't the start date) and Ends, as the reviews and
-    /// the detail page show them. Short rows, because chk clips long table values.
+    /// the detail page show them. Short rows, so long table values aren't cut.
     pub fn rows(recurrence: &Recurrence, start: NaiveDate) -> Vec<(&'static str, String)> {
         let (often, days) = recurrence.describe(start);
         let first = match recurrence.first(start) {
@@ -279,8 +232,8 @@ impl ChangeRepeat {
 }
 
 /// The form's answers so far. chk only shows each validator its own step, so later steps read
-/// the earlier answers from here. The new-event forms, Change time and Change repeat share these
-/// steps.
+/// the earlier answers from here. Change time, Propose new time and the meeting request share
+/// these steps.
 #[derive(Default)]
 pub struct FormTimes {
     date: Option<NaiveDate>,
@@ -291,90 +244,72 @@ pub struct FormTimes {
 }
 
 impl FormTimes {
-    /// No answers yet, except the start date when it's already known: the Day view's Create
-    /// Event skips Date / First Day, and Last Day and End Time read the start from here.
-    pub fn starting(date: Option<NaiveDate>) -> FormTimes {
-        FormTimes { date, ..FormTimes::default() }
-    }
-
-    /// Date or First Day: on or after today, and not after `latest`.
-    pub fn date_step(title: &str, times: Rc<RefCell<FormTimes>>) -> FormItem {
-        FormItem::number(title, NumberVariant::Date, move |_ctx: &mut Context, input: String| {
+    /// Date or First Day, typed as DD-MM: on or after today, and not after `latest`.
+    pub fn date_step(label: &str, times: Rc<RefCell<FormTimes>>) -> Get {
+        Self::step(label, move |input: &str| {
             let mut times = times.borrow_mut();
-            let date = Event::date(&input);
+            let date = Event::date(input);
             times.date = date;
-            let checked = match date {
-                None => Err("Not a valid date."),
+            match date {
+                None => Err("Not a valid date. Type it as DD-MM."),
                 Some(date) if times.latest.is_some_and(|latest| date > latest) => {
                     Err("Must be on or before the repeat ends.")
                 }
-                Some(date) => Ok(date),
-            };
-            Self::validity(&input, checked)
+                Some(_) => Ok(()),
+            }
         })
     }
 
-    /// Repeats and How Many Times?. Blank is allowed on the count. Its validator's valid result
-    /// carries the hint chk shows under the keypad in place of its fixed "Enter number".
-    pub fn repeat_steps(never: bool) -> Vec<FormItem> {
-        let options = Repeat::options().into_iter()
-            .filter(|repeat| never || *repeat != Repeat::Never)
-            .map(Repeat::label)
-            .collect();
+    /// Repeats and How Many Times?. The count is typed and may be left blank, or 0, for no end.
+    pub fn repeat_steps() -> Vec<Get> {
+        let options = Repeat::options().into_iter().map(Repeat::label).collect();
+        let count = |value: &Value| match value {
+            Value::String(input) if input.trim().parse::<u16>().is_ok_and(|count| count <= 999) => {
+                Ok(())
+            }
+            _ => Err("Must be 1 to 999, or blank for no end.".to_string()),
+        };
         vec![
-            FormItem::enumerator("Repeats", options),
-            FormItem::number(
-                "How Many Times?",
-                NumberVariant::Number,
-                // Blank or 0 (chk's number keypad shows "0" until something is typed), or 1 to 999.
-                |_ctx: &mut Context, input: String| {
-                    let count = input.parse::<u16>().ok();
-                    match input.is_empty() || count.is_some_and(|count| count <= 999) {
-                        true => FormValidState::ValidWithData(
-                            "How many times should this repeat? Leave at 0 for no end.".into(),
-                        ),
-                        false => FormValidState::InvalidWithData("Must be 1 to 999.".into()),
-                    }
-                },
-            ),
+            Get::choice("Repeats", options),
+            Get::string("Number of times (blank for no end)", false, vec![], Some(Rc::new(count))),
         ]
     }
 
-    pub fn start_step(title: &str, times: Rc<RefCell<FormTimes>>) -> FormItem {
-        FormItem::text(title, "9:30 AM", None, move |_ctx: &mut Context, input: String| {
-            let start = Event::time(&input, None, false);
+    pub fn start_step(label: &str, times: Rc<RefCell<FormTimes>>) -> Get {
+        Self::step(label, move |input: &str| {
+            let start = Event::time(input, None, false);
             times.borrow_mut().start = start.ok();
-            Self::validity(&input, start)
+            start.map(|_| ())
         })
     }
 
     /// End Date or Last Day: the first such date on or after the start, at most 28 days later.
     /// The limit is a form rule only; `Timing::is_valid` and `apply` accept longer events.
-    pub fn end_date_step(title: &str, times: Rc<RefCell<FormTimes>>) -> FormItem {
-        FormItem::number(title, NumberVariant::Date, move |_ctx: &mut Context, input: String| {
+    pub fn end_date_step(label: &str, times: Rc<RefCell<FormTimes>>) -> Get {
+        Self::step(label, move |input: &str| {
             let mut times = times.borrow_mut();
-            let end = times.date.and_then(|start| Event::date_from(&input, start));
+            let end = times.date.and_then(|start| Event::date_from(input, start));
             let checked = match times.date.zip(end) {
-                None => Err("Not a valid date."),
+                None => Err("Not a valid date. Type it as DD-MM."),
                 Some((start, end)) if (end - start).num_days() > 28 => {
                     Err("Must be on or after the start.")
                 }
                 Some((_, end)) => Ok(end),
             };
             times.end_date = checked.ok();
-            Self::validity(&input, checked)
+            checked.map(|_| ())
         })
     }
 
     /// End Time: after the start in `zone`. With an End Date step it ends on that date;
-    /// without one (the new-event forms) an earlier end means the next day. An hour of 1 to 12
-    /// with no AM/PM and no leading zero is AM or PM, whichever comes first after the start;
-    /// on an End Date after the start date it's an error asking for AM or PM.
-    pub fn end_time_step(times: Rc<RefCell<FormTimes>>, zone: Tz) -> FormItem {
-        FormItem::text("End Time", "9:30 AM", None, move |_ctx: &mut Context, input: String| {
+    /// without one (the meeting request) an earlier end means the next day. An hour of 1 to
+    /// 12 with no AM/PM and no leading zero is AM or PM, whichever comes first after the
+    /// start; on an End Date after the start date it's an error asking for AM or PM.
+    pub fn end_time_step(times: Rc<RefCell<FormTimes>>, zone: Tz) -> Get {
+        Self::step("End Time", move |input: &str| {
             let times = times.borrow();
             let later_day = times.date.zip(times.end_date).is_some_and(|(date, end)| end > date);
-            let checked = Event::time(&input, times.start, later_day).and_then(|end| {
+            Event::time(input, times.start, later_day).and_then(|end| {
                 let timing = match (times.date, times.start, times.end_date) {
                     (Some(date), Some(start), Some(end_date)) => Some(Timing::Timed {
                         start: date.and_time(start), end: end_date.and_time(end), time_zone: zone,
@@ -387,18 +322,18 @@ impl FormTimes {
                     Some(timing) if timing.is_valid() => Ok(()),
                     Some(_) => Err("Must be after the start."),
                 }
-            });
-            Self::validity(&input, checked)
+            })
         })
     }
 
-    /// Blank turns Continue off without an error; otherwise `checked`'s error shows inline.
-    fn validity<T>(input: &str, checked: Result<T, &str>) -> FormValidState {
-        match checked {
-            _ if input.is_empty() => FormValidState::Invalid,
-            Ok(_) => FormValidState::Valid,
-            Err(error) => FormValidState::InvalidWithData(error.into()),
-        }
+    /// A required typed step. chk skips the check while it's blank, which keeps Continue off
+    /// without an error; otherwise `check`'s error shows inline.
+    fn step(label: &str, check: impl Fn(&str) -> Result<(), &'static str> + 'static) -> Get {
+        let validate = move |value: &Value| match value {
+            Value::String(input) => check(input).map_err(str::to_string),
+            _ => Ok(()),
+        };
+        Get::string(label, true, vec![], Some(Rc::new(validate)))
     }
 }
 

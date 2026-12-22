@@ -1,4 +1,4 @@
-use chk::State;
+use chk::Value;
 use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, TimeDelta, Timelike, Utc};
 use chrono_tz::Tz;
 use ramp::prism::air::Name;
@@ -116,8 +116,8 @@ pub struct EventDetails {
 impl EventDetails {
     /// Reads the Additional options page: Location, Info and Link, each trimmed, blank as
     /// `None`. `None` if the Link fails `Event::web_link`, so no invalid link is kept.
-    pub fn from_states(states: &[State]) -> Option<EventDetails> {
-        let [State::Text(location), State::Text(info), State::Text(link)] = states else {
+    pub fn from_values(values: &[Value]) -> Option<EventDetails> {
+        let [Value::String(location), Value::String(info), Value::String(link)] = values else {
             unreachable!()
         };
         Some(EventDetails {
@@ -165,6 +165,7 @@ impl Event {
 
     /// The first `DD-MM` date on or after `earliest`: `earliest`'s year, else the next year.
     pub fn date_from(input: &str, earliest: NaiveDate) -> Option<NaiveDate> {
+        let input = input.trim();
         [earliest.year(), earliest.year() + 1].into_iter()
             .filter_map(|year| {
                 NaiveDate::parse_from_str(&format!("{input}-{year}"), "%d-%m-%Y").ok()
@@ -221,8 +222,8 @@ impl Event {
     /// `Personal`; Change category edits it afterwards. `dates` is the one the form was built
     /// with, so the Date index means the same day it was shown as. `None` if the Date index or
     /// the timing fails its checks (see `Timing::from_start`).
-    pub fn from_states(states: &[State], dates: DateScope, details: &EventDetails) -> Option<Event> {
-        let [State::Text(title), steps @ ..] = states else { unreachable!() };
+    pub fn from_values(values: &[Value], dates: DateScope, details: &EventDetails) -> Option<Event> {
+        let [Value::String(title), steps @ ..] = values else { unreachable!() };
         let (day, times) = dates.read(steps)?;
         let timing = Timing::from_start(day, times, Timing::device_zone())?;
         Some(Event {

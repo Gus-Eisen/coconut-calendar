@@ -1,5 +1,4 @@
-use chk::Context;
-use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
+use ramp::prism::air::{Air, Contract, Id, Instance, Metadata, Name};
 use serde::{Deserialize, Serialize};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,10 +84,10 @@ impl Busy {
     /// location is `hash(epoch, signer)`, so every device signed in as the same user opens the
     /// same instance for an epoch, as `Settings::open` does. An epoch this device already holds
     /// is reused, not created again: `create` on an existing instance still wakes every
-    /// `Watch::list::<Busy>()`, so the page build that calls `reconcile` would rebuild forever.
-    pub fn current(ctx: &mut Context) -> Instance<Busy> {
-        let me = ctx.air.me();
-        let instances = ctx.air.instances::<Busy>();
+    /// view watching `Busy`, so the view build that calls `reconcile` would rebuild forever.
+    pub fn current(air: &Air) -> Instance<Busy> {
+        let me = air.me();
+        let instances = air.instances::<Busy>();
         let held = instances.list().into_values().filter_map(|busy| {
             let epoch = {
                 let state = busy.pending();
@@ -116,8 +115,8 @@ impl Busy {
     /// it settles after one send. Nothing happens while no one in People has the Availability
     /// role. An epoch's first `Sync` also shares it with them, which covers the epoch 0 that
     /// `current` makes.
-    pub fn reconcile(ctx: &mut Context, agenda: &Agenda, settings: &Instance<Settings>) {
-        let me = ctx.air.me();
+    pub fn reconcile(air: &Air, agenda: &Agenda, settings: &Instance<Settings>) {
+        let me = air.me();
         let members = Self::members(settings, me);
         if members.is_empty() { return; }
         // `apply` drops a block it can't show, so asking for one would send it on every build.
@@ -125,7 +124,7 @@ impl Busy {
             .map(|(id, event)| (id, BusyBlock::new(event, me)))
             .filter(|(_, block)| block.is_valid())
             .collect::<BTreeMap<_, _>>();
-        let mut busy = Self::current(ctx);
+        let mut busy = Self::current(air);
         let (remove, first) = {
             let state = busy.pending();
             let remove = state.blocks.keys().filter(|id| !wanted.contains_key(id)).copied()
@@ -144,15 +143,15 @@ impl Busy {
     /// members in People now, so someone who no longer is one stops getting updates. They keep
     /// the old epoch as it was, retired. The new epoch is made, filled and shared before the
     /// old one is retired, so a device that stops halfway leaves the old one live, never none.
-    pub fn rekey(ctx: &mut Context, settings: &Instance<Settings>) {
-        let me = ctx.air.me();
-        let mut old = Self::current(ctx);
+    pub fn rekey(air: &Air, settings: &Instance<Settings>) {
+        let me = air.me();
+        let mut old = Self::current(air);
         let (epoch, blocks) = {
             let state = old.pending();
             (state.epoch.checked_add(1), state.blocks.clone())
         };
         let Some(epoch) = epoch else { return };
-        let mut new = ctx.air.instances::<Busy>().create(epoch);
+        let mut new = air.instances::<Busy>().create(epoch);
         if !blocks.is_empty() {
             new.send(BusyMessage::Sync { set: blocks, remove: BTreeSet::new() });
         }

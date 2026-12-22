@@ -1,11 +1,9 @@
-use chk::profiles::Profile;
-use chk::{Context, Display, ListItem, Page, PageType, Root, Theme, Watch};
+use chk::{Action, Activity, Context, Display, ListItem, Outcome};
 use chrono::Utc;
-use ramp::prism::air::Instance;
 
-use crate::{Agenda, EventRecord, MeetingRequest, Response, Settings, Timing};
+use crate::{Agenda, MeetingRequest, Response, Settings, Timing};
 
-use super::{DayScreen, EventScreen, PeopleScreen};
+use super::{EventScreen, MonthScreen, PeopleScreen};
 use super::proposal::ProposalScreen;
 use super::request::RequestScreen;
 
@@ -15,82 +13,71 @@ use super::request::RequestScreen;
 pub struct InvitesScreen;
 impl InvitesScreen {
     /// "Meeting requests" lists the requests waiting for an answer (`RequestScreen::received`),
-    /// and "Time proposals" the proposals (`ProposalScreen::received`), read from the events
-    /// this page already watches. "Waiting for you" lists the invites not yet answered, each
-    /// with a dot, and "Answered"
-    /// the rest, both soonest first by their next occurrence. Events that are over are left
-    /// out. It rebuilds like the month, so adding the sender as a contact shows their invites.
-    /// chk's `Watch` tuple takes at most 4, so this page can't watch anything more.
-    pub fn root(settings: Instance<Settings>) -> Root {
-        let watch = (
-            Watch::list::<EventRecord>(), Watch::contract(settings), Watch::list::<Profile>(),
-            Watch::list::<MeetingRequest>(),
-        );
-        Root::custom(Page::watching(
-            watch,
-            |ctx: &mut Context, theme: &Theme, (records, settings, _, requests)| {
-                // Invites never show busy times.
-                let agenda = Agenda::new(ctx, records, vec![], &settings);
-                let (now, zone) = (Utc::now(), Timing::device_zone());
-                let width = ctx.window.area().size.0;
-                let mut invites = agenda.invites().into_iter()
-                    .filter_map(|(record, event, response)| {
-                        let (date, timing) = event.upcoming(now)?;
-                        Some((record, event, response, date, timing))
-                    })
-                    .collect::<Vec<_>>();
-                invites.sort_by_key(|(.., timing)| timing.starts(zone));
-                let (mut waiting, mut answered) = (vec![], vec![]);
-                for (record, event, response, date, timing) in invites {
-                    let from = event.owner()
-                        .map(|owner| PeopleScreen::person(ctx, &settings, owner).1)
-                        .unwrap_or_default();
-                    let starts = timing.starts(zone);
-                    let when = match timing.instants() {
-                        Some(_) => {
-                            let time = Timing::format_short_time(starts.time());
-                            format!("{}, {time}", starts.format("%a %-d %b"))
-                        }
-                        None => starts.format("%a %-d %b").to_string(),
-                    };
-                    let subtitle = match response {
-                        Response::Pending => format!("From {from} · {when}"),
-                        response => format!("From {from} · {when} · {}", response.label()),
-                    };
-                    let title = DayScreen::fit_label(theme, width, event.title(), false);
-                    let detail = EventScreen::flow(record.clone(), &settings, date);
-                    let pending = response == Response::Pending;
-                    let row = ListItem::plain(&title, &subtitle, None, Some(detail));
-                    match pending {
-                        true => waiting.push(row.with_badge(true)),
-                        false => answered.push(row),
+    /// and "Time proposals" the proposals (`ProposalScreen::received`). "Waiting for you" lists
+    /// the invites not yet answered, each with a dot, and "Answered" the rest, both soonest
+    /// first by their next occurrence. Events that are over are left out. It rebuilds like the
+    /// month, so adding the sender as a contact shows their invites.
+    pub fn root(ctx: &Context) -> Activity {
+        let air = ctx.air();
+        let mut sources = MonthScreen::sources(&air);
+        sources.push((air.instances::<MeetingRequest>().boxed(), None));
+        Activity::view(None, None, None, Some(sources), |ctx: &Context| {
+            let air = ctx.air();
+            let settings = Settings::open(&air);
+            let agenda = Agenda::new(&air, &settings);
+            let (now, zone) = (Utc::now(), Timing::device_zone());
+            let mut invites = agenda.invites().into_iter()
+                .filter_map(|(record, event, response)| {
+                    let (date, timing) = event.upcoming(now)?;
+                    Some((record, event, response, date, timing))
+                })
+                .collect::<Vec<_>>();
+            invites.sort_by_key(|(.., timing)| timing.starts(zone));
+            let (mut waiting, mut answered) = (vec![], vec![]);
+            for (record, event, response, date, timing) in invites {
+                let from = event.owner()
+                    .map(|owner| PeopleScreen::person(ctx, &settings, owner).1)
+                    .unwrap_or_default();
+                let starts = timing.starts(zone);
+                let when = match timing.instants() {
+                    Some(_) => {
+                        let time = Timing::format_short_time(starts.time());
+                        format!("{}, {time}", starts.format("%a %-d %b"))
                     }
+                    None => starts.format("%a %-d %b").to_string(),
+                };
+                let subtitle = match response {
+                    Response::Pending => format!("From {from} · {when}"),
+                    response => format!("From {from} · {when} · {}", response.label()),
+                };
+                let record = record.clone();
+                let open = Action::run("Open", move |ctx: &Context| {
+                    Ok(Outcome::Open(EventScreen::activity(ctx, record.clone(), date)))
+                });
+                let row = MonthScreen::row(event.title(), &subtitle, None, Some(open));
+                match response == Response::Pending {
+                    true => waiting.push(ListItem { badge: true, ..row }),
+                    false => answered.push(row),
                 }
-                let mut lists = vec![];
-                let requests = RequestScreen::received(ctx, theme, &settings, requests);
-                if !requests.is_empty() {
-                    let label = format!("Meeting requests ({})", requests.len());
-                    lists.push(Display::list(Some(&label), requests, None));
-                }
-                let proposals = ProposalScreen::received(ctx, theme, &settings, &agenda);
-                if !proposals.is_empty() {
-                    let label = format!("Time proposals ({})", proposals.len());
-                    lists.push(Display::list(Some(&label), proposals, None));
-                }
-                if !waiting.is_empty() {
-                    let label = format!("Waiting for you ({})", waiting.len());
-                    lists.push(Display::list(Some(&label), waiting, None));
-                }
-                if !answered.is_empty() {
-                    lists.push(Display::list(Some("Answered"), answered, None));
-                }
-                if lists.is_empty() {
-                    let empty = "No invites or requests. \
-                                 Events people invite you to, and meeting requests, show up here.";
-                    lists.push(Display::instructions(empty));
-                }
-                PageType::root("Invites", vec![], lists, None, None, None)
-            },
-        ))
+            }
+            let requests = RequestScreen::received(ctx, &settings);
+            let proposals = ProposalScreen::received(ctx, &settings, &agenda);
+            let lists = [
+                (format!("Meeting requests ({})", requests.len()), requests),
+                (format!("Time proposals ({})", proposals.len()), proposals),
+                (format!("Waiting for you ({})", waiting.len()), waiting),
+                ("Answered".to_string(), answered),
+            ];
+            let mut lists = lists.into_iter().filter(|(_, rows)| !rows.is_empty())
+                .map(|(label, rows)| Display::data_list(label, "", rows, vec![]))
+                .collect::<Vec<_>>();
+            if lists.is_empty() {
+                lists.push(Display::text(
+                    "No invites or requests. \
+                     Events people invite you to, and meeting requests, show up here.",
+                ));
+            }
+            ("Invites".to_string(), lists)
+        })
     }
 }

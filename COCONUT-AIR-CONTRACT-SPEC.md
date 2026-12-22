@@ -672,6 +672,169 @@ can't be worked out, they panic.
 | `options` | `fn options() -> [Category; 2]` | The categories in the order the Change category picker lists them, `Personal` first. |
 | `label` | `fn label(self) -> &'static str` | `"Work"` or `"Personal"`. |
 
+### RAMP stack migration (2026-12-22)
+
+The views moved to EllaCouch20's RAMP refactor: chk is now presentation-free
+(`Activity::view`, `collect`, `view_and_edit`, `Outcome`, `Get`, `Value`,
+`Action`) and pelican-chk renders it. No Coconut contract, message, init,
+field or contract id changed, so stored events, settings, busy times and
+requests read as before. This section supersedes the historic UI text below
+wherever they disagree (the Today button, keypads, `Form`/`Review`/`Success`
+pages, `fit_label`, `Page::watching`); that text is kept as history and the
+rest of it describes behaviour that carried over.
+
+Status: the latest isolated refactor passes `cargo check --all-targets --locked`,
+`cargo clippy --all-targets --locked`, and `cargo build --locked` on macOS.
+On iPhone, Month scrolling, regular event creation and editing, Today from
+off-screen dates, Review Back, saving Additional options (Location), and
+returning to the event after Edit Save passed. Today initially scrolled to
+the wrong day because `ActivityView::reveal` laid out the newly loaded rows
+using stale requested sizes. It now requests sizes before each layout.
+Sharing, contacts and broader recurring-event and invite flows still need
+device regression tests before TestFlight. A fresh chk `Accounts` defaults
+to a **public** profile (`chk/src/air/account.rs:27`), so use a separate
+development installation when testing the breaking profile schema.
+
+Dependencies: the stack's crates on crates.io predate the refactor, so
+`Cargo.toml` declares version requirements and temporary `[patch]`
+overrides to pinned sibling checkouts; it is not yet publishable.
+`bash scripts/bootstrap-siblings.sh` clones each missing sibling next to this
+repo at its pinned commit, or checks that an existing one is at that commit
+with only its patch applied, and stops otherwise. It then checks `../winit` is
+ramp-winit 0.30.15 (crate SHA-256
+`c6b3b191f1e8adc40ecef2ff2325afb06c4a71388e8c719daf311de86c5bd11e`) plus the
+iOS workaround patch, and runs `cargo metadata --locked`. `scripts/patches`
+holds `chk.diff` (base `5b3eaca45ec5f5056fc0e306d36e57981f703100`) and
+`pelican-chk.diff` (base `286d166b13e320624ad9f6b52c860976acde5523`) and
+`ramp-winit-0.30.15.diff`, the iOS winit workaround. The winit patch rebuilds
+`../winit` exactly from the crate. The script passed both against the existing
+checkouts and from a fresh parent folder (11 shallow, exact-commit GitHub
+fetches; three patches; `cargo metadata --locked`; unchanged lockfile).
+
+Changed:
+
+- **Entry point.** `CoconutCalendar` implements `chk::App`: Home, Invites and
+  People are `Root::general` roots, run by `pelican_chk::run!`.
+- **Data model API.** The data model takes `&Air` (`ctx.air()`, the current
+  account) instead of `&mut Context`. `Agenda::new(air, settings)` lists the
+  `EventRecord`, `Busy` and `Profile` instances itself. Forms read
+  `chk::Value` (`from_values`) instead of `State` (`from_states`).
+- **Live views.** A view rebuilds from its instance sources
+  (`MonthScreen::sources`: `EventRecord`, `Busy`, `Settings`, `Profile`,
+  `PublicProfile`, plus `MeetingRequest` where requests show) instead of
+  `Page::watching`. The 4-watch limit is gone.
+- **Steps.** A multi-step form is one `Activity::collect`: one page per
+  step under the form's title. A list step's label isn't drawn, so the
+  Start Time and End Time lists name themselves in their first row. A
+  step that fails its check, or steps that fail together (equal start and
+  end, the current time on Propose new time, a time the owner is busy for a
+  meeting request), keep you on the last step with the reason, instead of
+  showing it on the review.
+- **Typed dates and counts.** chk has no number keypad. Date, End Date,
+  First Day and Last Day are typed `DD-MM` text steps ("Date (DD-MM)").
+  How Many Times? is an optional text step ("Number of times (blank for no
+  end)") taking 0 to 999. 0 or blank means no end.
+- **Reviews.** A review is a View with **Continue**, opened by the steps'
+  finish as `Outcome::Next`, the next page of the same form. Back from a
+  review returns to the last step with every answer kept; finishing the steps
+  again replaces the review. This applies to the New Event, Propose Time,
+  Change Time, Change Repeat, Request, Add Person and Change Role reviews.
+- **Success pages.** Success is chk's confirmation (`EventScreen::done`). It
+  replaces the steps and the review, so its Done returns to the page the form
+  was started from.
+- **Edit pages.** Edit details (whole series, one occurrence, or this and
+  following events), Rename and Rename (you) are `view_and_edit_then` pages.
+  Save is on only when a value changed, and a successful save returns
+  (`Outcome::Back(1)`) to the page the edit was opened from, as before: the
+  event's detail page, or the person's page. On a repeating event the scope
+  step ("Which Events?") is replaced by the edit page, so Save still returns
+  to the detail page; Back leaves without saving. Other `view_and_edit` pages
+  are unchanged.
+- **Additional options.** The New Event Review is static and core-only
+  (Title, Category, timing), built once from the validated event, so it never
+  shows Location, Info or Link and can't go stale. Its Additional options
+  button opens a page filled from the latest saved draft. The draft is made
+  with the form (`NewEvent::activity`), not with each review, so saved values
+  survive Back to the steps, changed core answers and a new review; a new form
+  starts with an empty draft, and Back from the page without Save discards its
+  edits. It is a
+  `view_and_edit_then` page (opt-in; other edit pages are unchanged): Save
+  replaces the draft only and returns to the review (`Outcome::Back(1)`); Back
+  discards unsaved changes. Continue reads the latest draft, validates the
+  values again and creates the event once.
+- **Header and bottom buttons are fixed when a page opens**, so each one
+  checks again when tapped. The event page's edit icon says "You can no longer
+  edit this event." once this user can't. Invite people checks on opening and
+  on finishing that the event still exists and this user can still invite
+  (`AttendeesScreen::managed`). Agree / Decline on a proposal send only while
+  the proposal is still open and this user's to answer; Accept / Decline on a
+  meeting request rely on `MeetingRequest::accept` / `decline`, which ignore
+  an answered request. Each closes the page after the tap, since the buttons
+  can't disappear.
+- **Today.** The month's Today button scrolls today's row to the top, or as
+  near as the list allows, and the month stays there until scrolled
+  (`Outcome::Reveal` with the row's id, `Id::hash(&day)`). Without that row,
+  such as on a list built before midnight, nothing moves.
+- **Cancel.** Confirm pages (Hide, Block, Remove, Remove Someone) use chk's
+  Cancel.
+- **Person Removed.** It shows the person removed and the event count in one
+  message. Remove opens its confirm page as the next page of the person's
+  page, so Person Removed replaces both and its Done returns to People, as
+  before.
+- **Contacts and profiles.** chk's `Profile` is now `Profile.v2` (init = the
+  person's name). The old chk profile was `Profile.v1`
+  (`Id::hash("Profile")`). Ella confirmed the change is intentionally breaking:
+  there is no migration, and profiles and contacts are expected to be rebuilt.
+  `Profile::get` and chk's avatar drawing make a private
+  profile for anyone without one, and any profile makes its person a contact
+  (`Agenda::new`). So Coconut looks profiles up without making them
+  (`PeopleScreen::profile`), and draws chk's avatar only for people with a
+  profile here. Add Person and Invite people pick from
+  `Profile::selectable_contacts`. New contact (paste, or scan with
+  `Get::scan_qr`) checks `Profile::validate_contact`, then makes the profile
+  with `Profile::open`.
+- **Removed.** `DayScreen::fit_label` is gone (chk has no window or theme);
+  long values are cut by the renderer. `src/month/today.rs` (`MonthPage`) is
+  gone.
+
+Local patches to chk and pelican-chk (`scripts/patches`), each to go
+upstream:
+
+- `chk::Outcome::Next(Activity)`: opens an activity as the next page of the
+  current flow. pelican-chk inserts its pages after the current one, so Back
+  returns to that page as it was left, and a later `Back(n)` or
+  `Confirmation` treats the two as one page.
+- `chk::Outcome::Reveal(Id)`: scrolls the current view to the list item with
+  that id. pelican-chk loads the lazy rows around it, lays the page out and
+  scrolls by the row's measured top (`ActivityView::reveal`).
+- `chk::Activity::view_and_edit_then`: a `view_and_edit` whose save returns
+  an `Outcome`. `view_and_edit` is unchanged (its saves return
+  `Outcome::None`).
+- pelican-chk's collect reads values only from the steps sharing the
+  submitted step's finish (`Rc::ptr_eq`), so a review or a second collect in
+  the same flow doesn't add or duplicate answers.
+
+Upstream issues still open:
+
+- chk has no scroll-to-item (ramp-stack/chk#3); `Outcome::Reveal` is the
+  local answer.
+- A collect's `Outcome::Open` replaces the steps, so a review can't go back to
+  them; `Outcome::Next` is the local answer.
+- `view_and_edit`'s save can't navigate; `view_and_edit_then` is the local
+  answer.
+- A View's primary, secondary and header actions are fixed when it is built,
+  so they can't disappear after an answer (see the bullet above).
+- pelican-chk mixed the values of every page in a flow into a collect's
+  finish.
+- `Profile::get` and `Visual::Identity` create a profile for anyone without
+  one, which makes them a contact.
+- The refactored crates aren't on crates.io, so Coconut needs path
+  dependencies and pinned sibling checkouts.
+- The iOS build needs the local ramp-winit 0.30.15 workaround (the winit
+  patch).
+
+------
+
 ### The new-event forms
 
 The month screen has two buttons, **Create Event** and **Today** (UI: see 01);

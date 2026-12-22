@@ -1,4 +1,4 @@
-use chk::{FormItem, State};
+use chk::{Get, Value};
 use chrono::offset::LocalResult;
 use chrono::{
     DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone,
@@ -66,35 +66,35 @@ impl Timing {
     /// Reads a form's timing steps: First Day and Last Day, Date, Start Time and End Time (the
     /// overnight rule; typed in the request form), or Change time's typed Date, Start Time, End
     /// Date and End Time. The new-event form doesn't use this: `DateScope` and `TimeList`
-    /// choose its date and times (`from_start`). A step's
-    /// answer isn't checked again when an earlier one changes, so this makes the steps' checks
-    /// again: `None` if any fails.
-    pub fn from_states(states: &[State], time_zone: Tz) -> Option<Timing> {
-        let [State::Number(day), rest @ ..] = states else { unreachable!() };
+    /// choose its date and times (`from_start`). A step's answer isn't checked again when an
+    /// earlier one changes, so this makes the steps' checks again: `None` if any fails.
+    pub fn from_values(values: &[Value], time_zone: Tz) -> Option<Timing> {
+        let [Value::String(day), rest @ ..] = values else { unreachable!() };
         Self::from_start(Event::date(day)?, rest, time_zone)
     }
 
-    /// Reads the timing steps after Date or First Day, starting on `day`, as `from_states` does.
+    /// Reads the timing steps after Date or First Day, starting on `day`, as `from_values` does:
+    /// a Last Day, two list choices, two typed times, or a typed time, End Date and time.
     /// The Day view's Create Event already knows the date (year included), so its forms skip
     /// that step.
-    pub fn from_start(day: NaiveDate, states: &[State], time_zone: Tz) -> Option<Timing> {
+    pub fn from_start(day: NaiveDate, values: &[Value], time_zone: Tz) -> Option<Timing> {
         let time = |input: &str, after, later_day| Event::time(input, after, later_day).ok();
         let end_date = |input: &str| {
             Event::date_from(input, day).filter(|end| (*end - day).num_days() <= 28)
         };
-        let timing = match states {
-            [State::Number(last_day)] => {
+        let timing = match values {
+            [Value::String(last_day)] => {
                 Timing::AllDay { first_day: day, last_day: end_date(last_day)? }
             }
-            [State::Enumerator(start), State::Enumerator(end)] => {
+            [Value::Choice(start), Value::Choice(end)] => {
                 let (start, end) = (TimeList::Start.time(*start), TimeList::End.time(*end));
                 Timing::from_times(day, start, end, time_zone)?
             }
-            [State::Text(start), State::Text(end)] => {
+            [Value::String(start), Value::String(end)] => {
                 let start = time(start, None, false)?;
                 Timing::from_times(day, start, time(end, Some(start), false)?, time_zone)?
             }
-            [State::Text(start), State::Number(end_day), State::Text(end)] => {
+            [Value::String(start), Value::String(end_day), Value::String(end)] => {
                 let start = time(start, None, false)?;
                 let end_day = end_date(end_day)?;
                 let end = end_day.and_time(time(end, Some(start), end_day > day)?);
@@ -214,28 +214,27 @@ impl DateScope {
         day.map_or_else(|| DateScope::Window(Timing::today()), DateScope::Day)
     }
 
-    /// The Date list, a single-choice page that opens on today; `None` for a Day view. chk can't
-    /// check it, and every choice is valid.
-    pub fn step(self) -> Option<FormItem> {
+    /// The Date list, a single-choice page that opens on today; `None` for a Day view. Every
+    /// choice is valid.
+    pub fn step(self) -> Option<Get> {
         let DateScope::Window(first) = self else { return None };
         let full = |date: NaiveDate| date.format("%A, %-d %B %Y").to_string();
         let end = Self::end(first);
-        let rows: Vec<(String, String)> = first.iter_days().take_while(|date| *date < end)
+        let options = first.iter_days().take_while(|date| *date < end)
             .enumerate().map(|(index, date)| match index {
                 0 => ("Today".to_string(), full(date)),
                 1 => ("Tomorrow".to_string(), full(date)),
                 _ => (date.format("%a %-d %b %Y").to_string(), String::new()),
             }).collect();
-        let rows = rows.iter().map(|(title, subtitle)| (title.as_str(), subtitle.as_str()));
-        Some(FormItem::enumerator("Date", rows.collect()))
+        Some(Get::Choice { label: "Date".into(), options })
     }
 
     /// Splits a form's timing steps into the start date and the steps after it: a Day view has
     /// no Date step, a window starts with the chosen index. `None` if the index is past the list.
-    pub fn read(self, steps: &[State]) -> Option<(NaiveDate, &[State])> {
+    pub fn read(self, steps: &[Value]) -> Option<(NaiveDate, &[Value])> {
         match (self, steps) {
             (DateScope::Day(day), steps) => Some((day, steps)),
-            (DateScope::Window(first), [State::Enumerator(index), steps @ ..]) => {
+            (DateScope::Window(first), [Value::Choice(index), steps @ ..]) => {
                 let date = first.checked_add_days(Days::new(*index as u64))?;
                 (date < Self::end(first)).then_some((date, steps))
             }
@@ -267,14 +266,17 @@ impl TimeList {
         NaiveTime::MIN + TimeDelta::minutes(((first + index * 15) % (24 * 60)) as i64)
     }
 
-    /// A single-choice page that opens on the first choice. chk can't check it, so the choices
-    /// are checked together when the form is reviewed and saved (`Timing::from_start`).
-    pub fn step(self) -> FormItem {
-        let labels: Vec<String> = (0..96).map(|index| Timing::format_time(self.time(index))).collect();
-        let title = match self {
-            TimeList::Start => "Start Time",
-            TimeList::End => "End Time",
+    /// A single-choice page that opens on the first choice. A choice can't be checked alone, so
+    /// the choices are checked together when the form finishes (`Timing::from_start`). The
+    /// renderer doesn't show a choice step's label, so the first row names the step.
+    pub fn step(self) -> Get {
+        let (label, first) = match self {
+            TimeList::Start => ("Start Time", "Start time"),
+            TimeList::End => ("End Time", "End time"),
         };
-        FormItem::enumerator(title, labels.iter().map(|label| (label.as_str(), "")).collect())
+        let options = (0..96).map(|index| {
+            (Timing::format_time(self.time(index)), if index == 0 { first } else { "" }.into())
+        }).collect();
+        Get::Choice { label: label.into(), options }
     }
 }

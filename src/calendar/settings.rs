@@ -1,5 +1,4 @@
-use chk::Context;
-use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
+use ramp::prism::air::{Air, Contract, Id, Instance, Metadata, Name};
 use serde::{Deserialize, Serialize};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,10 +42,14 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The location is `hash((), signer)`, so this returns the existing settings if there are
-    /// any.
-    pub fn open(ctx: &mut Context) -> Instance<Settings> {
-        ctx.air.instances::<Settings>().create(())
+    /// This user's settings. The location is `hash((), signer)`, so every device signed in as
+    /// the same user opens the same instance. One this device holds is reused, not created
+    /// again: `create` on an existing instance still wakes the views watching `Settings`, so a
+    /// view build that opens them would rebuild forever.
+    pub fn open(air: &Air) -> Instance<Settings> {
+        let (me, instances) = (air.me(), air.instances::<Settings>());
+        instances.list().into_values().find(|settings| settings.pending().creator == me)
+            .unwrap_or_else(|| instances.create(()))
     }
 
     pub fn defaults(&self) -> &BTreeMap<Name, Role> { &self.defaults }

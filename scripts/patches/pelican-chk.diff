@@ -1,0 +1,300 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 4b4b756..bbc84a2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,7 +8,7 @@ pub use prism::Context as NativeContext;
+ pub use ramp;
+ pub use ramp::maverick_os::binary;
+ use prism::{Context, drawable::{Component, Drawable, Instruction, LayoutTree, Rect, text::Align}};
+-use prism::events::{ChangeHandler, DynEvent, ListenCallback, ListenFuture, OnChange, OnEvent, Timer, on_change, on_event};
++use prism::events::{ChangeHandler, ChildEvent, DynEvent, ListenCallback, ListenFuture, OnChange, OnEvent, Timer, on_change, on_event};
+ use pelican_ui::components::{
+     Alert, AspectRatioImage, Carousel, DataItem, MediaViewport, Message, MessageContent, MessageGroups,
+     PlaybackState, PlaybackView, QRCode,
+@@ -16,7 +16,7 @@ use pelican_ui::components::{
+ };
+ use pelican_ui::components::avatar::{Avatar, AvatarIconStyle, AvatarInput, AvatarSize};
+ use pelican_ui::components::button::{ActionData, IconButtonGroup, QuickActions};
+-use pelican_ui::components::list_item::{ListItem, ListItemInfoLeft, ListItemSection};
++use pelican_ui::components::list_item::{ListItem, ListItemGroup, ListItemInfoLeft, ListItemSection};
+ use pelican_ui::components::text::{Text, TextSize, TextStyle};
+ use pelican_ui::interface::{general::{Bumper, Header, Interface, Page}, navigation::RootInfo};
+ use ptsd::{Watch, avatar::AvatarContent, content::{Content, ContentBuilder, ContentChildren}};
+@@ -167,7 +167,7 @@ impl Application {
+                 activity => {
+                     let mut view = ActivityView::new(ctx, theme, activity, true, None);
+                     view.root_source = roots_source.map(|source| (index, source, refresh.clone()));
+-                    Flow::new(vec![Box::new(view)], None)
++                    Flow::new(vec![Box::new(view)], Some(ActivityView::collect_event as FlowEvent))
+                 }
+             };
+             let page = Box::new(view);
+@@ -754,6 +754,7 @@ impl ActivityView {
+             Err(error) => Err(error),
+         };
+         let failed = result.is_err();
++        let outcome = result.clone().unwrap_or(chk::Outcome::None);
+         self.submission_error(result.err());
+         if !failed {
+             if self.root {
+@@ -766,6 +767,8 @@ impl ActivityView {
+                 self.page.content.refresh(ctx);
+             }
+             ctx.emit(NavigationChanged);
++            let theme = self.theme.clone();
++            ActivityView::navigate(ctx, &theme, outcome, None, false);
+         }
+     }
+ 
+@@ -934,8 +937,7 @@ impl ActivityView {
+     pub fn flow(
+         ctx: &mut Context, theme: &Theme, activity: chk::Activity, root: bool, receive: Option<Rc<ReceiveValue>>,
+     ) -> Flow {
+-        let on_event = matches!(activity, chk::Activity::Collect {..})
+-            .then_some(ActivityView::collect_event as FlowEvent);
++        let on_event = Some(ActivityView::collect_event as FlowEvent);
+         let pages: Vec<Box<dyn AppPage>> = match activity {
+             chk::Activity::Collect {title, gets, mut instructions, finish} => {
+                 let mut gets = gets.into_iter();
+@@ -963,16 +965,31 @@ impl ActivityView {
+             }).collect()
+     }
+ 
++    /// Handles a flow's collect steps and pages opened as `Outcome::Next`. A collect's values
++    /// come from the steps sharing its finish, so a page opened after its last step is not one.
+     pub fn collect_event(flow: &mut Flow, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
++        if let Some(NextPage(next)) = event.downcast_ref::<NextPage>() {
++            ActivityView::next(flow, ctx, next.clone());
++            return vec![];
++        }
+         let Some(TextInputEvent::Submit {id}) = event.downcast_ref() else {return vec![event];};
+         let view = ActivityView::in_page(flow.current.as_mut().unwrap().as_mut());
++        let finish = match &view.activity {
++            Some(chk::Activity::Collect {finish, ..}) => finish.clone(),
++            _ => return vec![event],
++        };
+         if view.loading.is_some() {return vec![];}
+         if *id != view.page.content.id() && !view.fields.iter().any(|(_, field)| field == id) {
+             return vec![event];
+         }
+-        let complete = flow.index == flow.stored.len();
++        let step = |page: &dyn AppPage| matches!(
++            page.downcast_ref::<ActivityView>().and_then(|view| view.activity.as_ref()),
++            Some(chk::Activity::Collect {finish: other, ..}) if Rc::ptr_eq(other, &finish)
++        );
++        let complete = !flow.stored[flow.index..].iter().any(|page| step(page.as_ref()));
+         let mut values = Vec::new();
+-        let valid = flow.stored.iter_mut().filter(|_| complete).chain(flow.current.iter_mut())
++        let valid = flow.stored[..flow.index].iter_mut().filter(|page| complete && step(page.as_ref()))
++            .chain(flow.current.iter_mut())
+             .try_fold(true, |valid, page| {
+                 let view = ActivityView::in_page(page.as_mut());
+                 let answers = view.values();
+@@ -989,16 +1006,17 @@ impl ActivityView {
+             ctx.emit(NavigationEvent::Next);
+             return vec![];
+         }
+-        let root = ActivityView::in_page(flow.stored.first_mut()
+-            .unwrap_or_else(|| flow.current.as_mut().unwrap()).as_mut()).root;
++        let first = if flow.index == 0 {flow.current.as_mut().unwrap()} else {&mut flow.stored[0]};
++        let root = ActivityView::in_page(first.as_mut()).root;
+         let view = ActivityView::in_page(flow.current.as_mut().unwrap().as_mut());
+-        let chk::Activity::Collect {finish, ..} = view.activity.as_ref().unwrap() else {return vec![];};
+         match finish(&ctx.resource::<chk::Context>().unwrap(), &values) {
+             Ok(chk::Outcome::Open(next)) if root => ActivityView::show(ctx, &view.theme, next, None),
+             Ok(chk::Outcome::Open(next)) => {
+                 let next = ActivityView::flow(ctx, &view.theme, next, false, None);
+                 ctx.emit(NavigationEvent::restart(next));
+             }
++            Ok(chk::Outcome::Next(next)) => ActivityView::next(flow, ctx, next),
++            Ok(chk::Outcome::Reveal(id)) => ctx.emit(RevealItem(id)),
+             Ok(chk::Outcome::Back(count)) => {
+                 for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
+             }
+@@ -1785,24 +1803,7 @@ impl ActivityView {
+                     ctx.emit(NavigationChanged);
+                 }
+                 match result {
+-                    Ok(chk::Outcome::Confirmation {title, message, avatar}) => {
+-                        let next = ActivityView::confirmation(ctx, theme, title, message, avatar);
+-                        ctx.emit(NavigationEvent::restart(Flow::new(vec![Box::new(next)], None)));
+-                    }
+-                    Ok(chk::Outcome::Open(activity)) if replace => {
+-                        let flow = ActivityView::flow(ctx, theme, activity, false, None);
+-                        ctx.emit(NavigationEvent::restart(flow));
+-                    }
+-                    Ok(chk::Outcome::Open(activity)) => ActivityView::show(
+-                        ctx, theme, activity, target.map(|id| Rc::new(move |ctx: &mut Context, value| {
+-                            ActivityView::receive(ctx, Some(id), value);
+-                        }) as Rc<ReceiveValue>),
+-                    ),
+-                    Ok(chk::Outcome::Back(count)) => {
+-                        for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
+-                    }
+-                    Ok(chk::Outcome::Select(item)) => ActivityView::receive(ctx, target, Err(item)),
+-                    Ok(chk::Outcome::None) => {}
++                    Ok(outcome) => ActivityView::navigate(ctx, theme, outcome, target, replace),
+                     Err(message) => {
+                         let header = Header::stack(theme, action.label(), None);
+                         let (loading_theme, loading_header) = (theme.clone(), header.clone());
+@@ -1826,6 +1827,117 @@ impl ActivityView {
+         })
+     }
+ 
++    /// Goes where an action's or a save's `outcome` says. `Next` and `Reveal` reach the
++    /// current flow and view as events.
++    pub fn navigate(ctx: &mut Context, theme: &Theme, outcome: chk::Outcome, target: Option<Uuid>, replace: bool) {
++        match outcome {
++            chk::Outcome::Confirmation {title, message, avatar} => {
++                let next = ActivityView::confirmation(ctx, theme, title, message, avatar);
++                ctx.emit(NavigationEvent::restart(Flow::new(vec![Box::new(next)], None)));
++            }
++            chk::Outcome::Open(activity) if replace => {
++                let flow = ActivityView::flow(ctx, theme, activity, false, None);
++                ctx.emit(NavigationEvent::restart(flow));
++            }
++            chk::Outcome::Open(activity) => ActivityView::show(
++                ctx, theme, activity, target.map(|id| Rc::new(move |ctx: &mut Context, value| {
++                    ActivityView::receive(ctx, Some(id), value);
++                }) as Rc<ReceiveValue>),
++            ),
++            chk::Outcome::Next(activity) => ctx.emit(NextPage(activity)),
++            chk::Outcome::Reveal(id) => ctx.emit(RevealItem(id)),
++            chk::Outcome::Back(count) => {
++                for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
++            }
++            chk::Outcome::Select(item) => ActivityView::receive(ctx, target, Err(item)),
++            chk::Outcome::None => {}
++        }
++    }
++
++    /// Opens `activity` after the current page of `flow`, replacing any pages after it, or
++    /// as a new flow from a root page.
++    pub fn next(flow: &mut Flow, ctx: &mut Context, activity: chk::Activity) {
++        let first = if flow.index == 0 {flow.current.as_mut().unwrap()} else {&mut flow.stored[0]};
++        let view = ActivityView::in_page(first.as_mut());
++        let (root, theme) = (view.root, view.theme.clone());
++        if root {return ActivityView::show(ctx, &theme, activity, None);}
++        let mut next = ActivityView::flow(ctx, &theme, activity, false, None);
++        flow.stored.truncate(flow.index);
++        flow.stored.extend(next.current.take().into_iter().chain(next.stored.drain(..)));
++        ctx.emit(NavigationEvent::Next);
++    }
++
++    /// Scrolls the list item `id` of this view's content to the top, or as near as the
++    /// content allows, from its measured position. It loads the lazy rows around it first.
++    pub fn reveal(&mut self, ctx: &mut Context, size: (f32, f32), id: chk::Id) {
++        let Some(chk::Activity::View {content, ..}) = &self.activity else {return;};
++        if size.1 <= 0.0 {return;}
++        let app = ctx.resource::<chk::Context>().unwrap();
++        let found = content(&app).1.iter().enumerate().find_map(|(index, display)| match display {
++            chk::Display::Data {items, ..} | chk::Display::List {items, ..} => {
++                items.iter().position(|item| item.id == id).map(|row| (index, row))
++            }
++            _ => None,
++        });
++        let Some((display, row)) = found else {return;};
++        if display >= self.page.content.children.1.len() {return;}
++        ActivityView::window(ctx, &mut self.page.content.children.1, display);
++        let Some(list) = ActivityView::rows(self.page.content.children.1[display].as_mut()) else {return;};
++        ActivityView::window(ctx, list, row);
++        for _ in 0..4 {
++            // Layout uses the sizes last requested, which predate the rows just loaded.
++            Drawable::request_width(&mut self.page);
++            Drawable::request_height(&mut self.page, size.0);
++            let layout = Drawable::layout(&mut self.page, size);
++            let scroll = self.page.content.children.scroll();
++            let top = self.row_top(&layout, display, row);
++            let Some(top) = top else {return;};
++            if (top - scroll).abs() < 0.5 {return;}
++            self.page.content.children.set_scroll(top);
++        }
++    }
++
++    /// The top of `row` in content child `display`, in the content's scroll coordinates.
++    pub fn row_top(&self, layout: &LayoutTree, display: usize, row: usize) -> Option<f32> {
++        let index = Component::children(&self.page).iter().position(|child| child.is::<Bin<Stack, Content>>())?;
++        let (_, content) = layout.1.get(index)?.1.1.first()?;
++        let (_, scroll) = content.1.first()?;
++        let (body_offset, body) = scroll.1.first()?;
++        let list = &self.page.content.children.1;
++        let (offset, child) = body.1.get(list.child_index(display)?)?;
++        let y = ActivityView::row_y(list[display].as_ref(), child, row)?;
++        Some(self.page.content.children.scroll() + body_offset.1 + offset.1 + y)
++    }
++
++    /// The top of `row` in the first row list inside `view`, laid out as `layout`.
++    pub fn row_y(view: &dyn Drawable, layout: &LayoutTree, row: usize) -> Option<f32> {
++        if let Some(list) = view.downcast_ref::<ContentChildren>() {
++            return layout.1.get(list.child_index(row)?).map(|(offset, _)| offset.1);
++        }
++        let children = view.downcast_ref::<DataItem>().map(Component::children)
++            .or_else(|| view.downcast_ref::<ListItemSection>().map(Component::children))
++            .or_else(|| view.downcast_ref::<ListItemGroup>().map(Component::children))?;
++        children.into_iter().zip(&layout.1).find_map(|(child, (offset, layout))| {
++            ActivityView::row_y(child, layout, row).map(|y| offset.1 + y)
++        })
++    }
++
++    /// The first row list inside `view`: a data item's, a list section's or a group's.
++    pub fn rows(view: &mut dyn Drawable) -> Option<&mut ContentChildren> {
++        if view.is::<ContentChildren>() {return view.downcast_mut();}
++        let children = if view.is::<DataItem>() {Component::children_mut(view.downcast_mut::<DataItem>()?)}
++            else if view.is::<ListItemSection>() {Component::children_mut(view.downcast_mut::<ListItemSection>()?)}
++            else {Component::children_mut(view.downcast_mut::<ListItemGroup>()?)};
++        children.into_iter().find_map(ActivityView::rows)
++    }
++
++    /// Loads the window of at most 20 rows around `index` when it isn't loaded.
++    pub fn window(ctx: &mut Context, list: &mut ContentChildren, index: usize) {
++        if index >= list.total() || list.child_index(index).is_some() {return;}
++        let start = index.saturating_sub(4).min(list.total().saturating_sub(20));
++        list.load(ctx, start..(start + 20).min(list.total()));
++    }
++
+     pub fn action_icon(action: &chk::Action) -> Icons {
+         match action {
+             chk::Action::Open {icon, ..} => ActivityView::icon(icon),
+@@ -2142,6 +2254,34 @@ impl ActivityView {
+     }
+ }
+ 
++/// `Outcome::Next` from a view's action or save, for its flow.
++#[derive(Clone)]
++struct NextPage(chk::Activity);
++
++impl fmt::Debug for NextPage {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {f.write_str("NextPage")}
++}
++
++impl prism::events::Event for NextPage {
++    fn pass(&self, _ctx: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
++        for child in children {*child.event = Some(self.clone());}
++    }
++}
++
++/// `Outcome::Reveal`, for the displayed view.
++#[derive(Clone, Copy)]
++struct RevealItem(chk::Id);
++
++impl fmt::Debug for RevealItem {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {write!(f, "RevealItem({})", self.0)}
++}
++
++impl prism::events::Event for RevealItem {
++    fn pass(&self, _ctx: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
++        for child in children {*child.event = Some(*self);}
++    }
++}
++
+ impl fmt::Debug for ActivityView {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("ActivityView").field("page", &self.page).finish_non_exhaustive()
+@@ -2168,6 +2308,7 @@ impl Drawable for ActivityView {
+         instructions
+     }
+     fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
++        if let Some(RevealItem(id)) = event.downcast_ref::<RevealItem>() {return self.reveal(ctx, layout.0, *id);}
+         for event in self.dispatch(ctx, event) {self.page.event(ctx, layout, event);}
+     }
+     fn retain(&mut self, ctx: &mut Context, old: &dyn Drawable) {

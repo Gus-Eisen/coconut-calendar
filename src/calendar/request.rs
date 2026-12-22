@@ -1,6 +1,5 @@
-use chk::Context;
 use chrono::{DateTime, Utc};
-use ramp::prism::air::{Contract, Id, Instance, Metadata, Name};
+use ramp::prism::air::{Air, Contract, Id, Instance, Metadata, Name};
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
@@ -51,10 +50,10 @@ impl MeetingRequest {
     /// Asks `owner` for a meeting titled `title` at `timing` and shares the request with them.
     /// `None`, making nothing, for `owner` being this user: AIR panics if an instance is shared
     /// with its own identity.
-    pub fn create(ctx: &mut Context, owner: Name, title: String, timing: Timing) -> Option<Instance<MeetingRequest>> {
-        if owner == ctx.air.me() { return None; }
+    pub fn create(air: &Air, owner: Name, title: String, timing: Timing) -> Option<Instance<MeetingRequest>> {
+        if owner == air.me() { return None; }
         let init = RequestInit { id: EventId::random(), owner, title, timing };
-        let request = ctx.air.instances::<MeetingRequest>().create(init);
+        let request = air.instances::<MeetingRequest>().create(init);
         request.share(owner);
         Some(request)
     }
@@ -64,8 +63,8 @@ impl MeetingRequest {
     /// The event has the request's title and time; the owner's People defaults are on it as
     /// `EventRecord::create` adds them, and the requester as a Viewer who has already accepted.
     /// Nothing happens unless it still waits and `shows_to_owner`.
-    pub fn accept(ctx: &mut Context, request: &mut Instance<MeetingRequest>, settings: &Instance<Settings>) {
-        let me = ctx.air.me();
+    pub fn accept(air: &Air, request: &mut Instance<MeetingRequest>, settings: &Instance<Settings>) {
+        let me = air.me();
         let state = request.pending().clone();
         let shown = state.shows_to_owner(me, &settings.pending(), request.id(), Utc::now());
         if state.answer.is_some() || !shown { return; }
@@ -90,7 +89,7 @@ impl MeetingRequest {
             last_changed_by: me,
             created: 0,
         };
-        EventRecord::create_with(ctx, settings, event, vec![requester]);
+        EventRecord::create_with(air, settings, event, vec![requester]);
         request.send(RequestMessage::Answer { accepted: true });
     }
 

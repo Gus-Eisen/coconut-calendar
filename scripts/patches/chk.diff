@@ -1,0 +1,56 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -412,7 +412,7 @@
+         utility: Option<(String, Action, bool)>,
+         instances: Option<Vec<InstanceSource>>,
+         items: ItemsFn,
+-        save: SaveFn,
++        save: FinishFn,
+     },
+     ViewAndInput {
+         title: String,
+@@ -463,6 +463,20 @@
+         instances: Option<Vec<Box<dyn DynInstances>>>,
+         items: impl Fn(&Context) -> Vec<Item> + 'static,
+         save: impl Fn(&Context, &[Value]) -> Result<(), String> + 'static,
++    ) -> Activity {
++        Activity::view_and_edit_then(title, utility, instances, items, move |ctx, values| {
++            save(ctx, values)?;
++            Ok(Outcome::None)
++        })
++    }
++
++    /// As `view_and_edit`, but a successful save goes where its outcome says;
++    /// `Outcome::None` keeps the page open.
++    pub fn view_and_edit_then(
++        title: impl Into<String>, utility: Option<(&str, Action, bool)>,
++        instances: Option<Vec<Box<dyn DynInstances>>>,
++        items: impl Fn(&Context) -> Vec<Item> + 'static,
++        save: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
+     ) -> Activity {
+         Activity::ViewAndEdit {
+             title: title.into(),
+@@ -528,10 +542,7 @@
+         if !self.can_submit(ctx, values)? {return Ok(Outcome::None);}
+         match self {
+             Activity::Collect {finish, ..} => finish(ctx, values),
+-            Activity::ViewAndEdit {save, ..} => {
+-                save(ctx, values)?;
+-                Ok(Outcome::None)
+-            }
++            Activity::ViewAndEdit {save, ..} => save(ctx, values),
+             Activity::ViewAndInput {submit, ..} => {
+                 submit(ctx, &values[0])?;
+                 Ok(Outcome::None)
+@@ -583,6 +594,11 @@
+ pub enum Outcome {
+     None,
+     Open(Activity),
++    /// Opens the activity as the next page of the current one: Back returns to the current
++    /// page as it was left, and a later `Back` or `Confirmation` counts the two as one page.
++    Next(Activity),
++    /// Brings the item with this id in the current view's lists into view.
++    Reveal(Id),
+     Back(usize),
+     Select(ListItem),
+     Confirmation {

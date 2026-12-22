@@ -1,4 +1,4 @@
-use chk::State;
+use chk::Value;
 use chrono::{Datelike, Days, Months, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
@@ -21,12 +21,12 @@ pub struct Recurrence {
 
 impl Recurrence {
     /// Reads the Repeats and How Many Times? steps; `None` for "Doesn't repeat". The form
-    /// always makes an interval of 1 and no until date. Blank or 0 (chk's number keypad starts
-    /// at "0") means no end. The validators have checked every input.
-    pub fn from_states(states: &[State], start: NaiveDate) -> Option<Recurrence> {
-        let [State::Enumerator(repeat), State::Number(times)] = states else { unreachable!() };
+    /// always makes an interval of 1 and no until date. Blank or 0 means no end. The validators
+    /// have checked every input.
+    pub fn from_values(values: &[Value], start: NaiveDate) -> Option<Recurrence> {
+        let [Value::Choice(repeat), Value::String(times)] = values else { unreachable!() };
         let frequency = Repeat::options()[*repeat].frequency(start)?;
-        let count = times.parse::<u16>().ok().filter(|count| *count > 0);
+        let count = times.trim().parse::<u16>().ok().filter(|count| *count > 0);
         Some(Recurrence { frequency, interval: 1, until: None, count, exceptions: BTreeMap::new() })
     }
 

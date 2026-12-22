@@ -6,8 +6,9 @@ rust-version = "1.88"
 
 [dependencies]
 ramp = {package = "ramp2", version = "3.0.4"}
-chk = {version = "2.0.0", git = "https://github.com/ramp-stack/chk", rev = "2da2ba12e6973c17ffa7d8e70dc218d342552fdf"}
-pelican_ui = {version = "3.0.0", git = "https://github.com/ramp-stack/pelican_ui", rev = "4522d2919738a6e042faa530c3f04f8bca66a5cf"}
+chk = {version = "2.0.0"}
+pelican_ui = {version = "3.0.0"}
+pelican-chk = {version = "0.1.0"}
 chrono = {version = "0.4.44", features = ["serde"]}
 serde = {version = "1", features = ["derive"]}
 chrono-tz = {version = "0.10.4", features = ["serde"]}
@@ -62,3 +63,19 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.weezl]
 opt-level = 3
+
+# Development overrides for the pinned sibling checkouts (scripts/bootstrap-siblings.sh): the
+# published crates predate the RAMP stack refactor, so this manifest is not publishable.
+[patch.crates-io]
+chk = { path = "../chk" }
+pelican_ui = { path = "../pelican_ui" }
+pelican-chk = { path = "../pelican-chk" }
+maverick_os = { path = "../maverick_os" }
+air_server = { path = "../air_server" }
+prism2 = { path = "../prism" }
+ramp2 = { path = "../ramp" }
+ramp-winit = { path = "../winit" }
+wgpu_prism = { path = "../wgpu_prism" }
+
+[patch."https://github.com/EllaCouch20/air_live"]
+air_live = { path = "../air_live" }

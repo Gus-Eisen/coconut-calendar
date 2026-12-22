@@ -1,0 +1,612 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -421,6 +421,7 @@
+     "block2",
+     "dispatch",
+     "NSArray",
++    "NSBundle",
+     "NSEnumerator",
+     "NSGeometry",
+     "NSObjCRuntime",
+@@ -445,6 +446,9 @@
+     "UIPanGestureRecognizer",
+     "UIPinchGestureRecognizer",
+     "UIResponder",
++    "UIScene",
++    "UISceneDefinitions",
++    "UISceneSession",
+     "UIRotationGestureRecognizer",
+     "UIScreen",
+     "UIScreenMode",
+@@ -454,6 +458,7 @@
+     "UIView",
+     "UIViewController",
+     "UIWindow",
++    "UIWindowScene",
+ ]
+ 
+ [target.'cfg(target_os = "macos")'.dependencies.core-graphics]
+--- a/src/platform_impl/ios/app_state.rs
++++ b/src/platform_impl/ios/app_state.rs
+@@ -13,14 +13,17 @@
+     kCFRunLoopCommonModes, CFRunLoopAddTimer, CFRunLoopGetMain, CFRunLoopRef, CFRunLoopTimerCreate,
+     CFRunLoopTimerInvalidate, CFRunLoopTimerRef, CFRunLoopTimerSetNextFireDate,
+ };
+-use objc2::rc::Retained;
++use objc2::rc::{Retained, Weak};
+ use objc2::runtime::AnyObject;
+-use objc2::{msg_send, sel};
++use objc2::{msg_send, sel, ClassType};
+ use objc2_foundation::{
+-    CGRect, CGSize, MainThreadMarker, NSInteger, NSObjectProtocol, NSOperatingSystemVersion,
+-    NSProcessInfo,
++    CGRect, CGSize, MainThreadMarker, NSInteger, NSNotification, NSObjectProtocol,
++    NSOperatingSystemVersion, NSProcessInfo,
+ };
+-use objc2_ui_kit::{UIApplication, UICoordinateSpace, UIView, UIWindow};
++use objc2_ui_kit::{
++    UIApplication, UICoordinateSpace, UIView, UIWindow, UIWindowScene,
++    UIWindowSceneSessionRoleApplication,
++};
+ 
+ use super::window::WinitUIWindow;
+ use crate::dpi::PhysicalSize;
+@@ -138,6 +141,12 @@
+     app_state: Option<AppStateImpl>,
+     control_flow: ControlFlow,
+     waker: EventLoopWaker,
++    scene_lifecycle: bool,
++    window_scene: Option<Retained<UIWindowScene>>,
++    scene_active: bool,
++    // Keep window ownership with the application while UIKit disconnects its scene.
++    // (window, was hidden, was key)
++    disconnected_windows: Vec<(Weak<WinitUIWindow>, bool, bool)>,
+ }
+ 
+ impl AppState {
+@@ -163,11 +172,152 @@
+                     }),
+                     control_flow: ControlFlow::default(),
+                     waker,
++                    scene_lifecycle: false,
++                    window_scene: None,
++                    scene_active: false,
++                    disconnected_windows: Vec::new(),
+                 });
+             }
+             init_guard(&mut guard);
+         }
+         RefMut::map(guard, |state| state.as_mut().unwrap())
++    }
++
++    pub(crate) fn set_scene_lifecycle(&mut self, enabled: bool) {
++        self.scene_lifecycle = enabled;
++    }
++
++    pub(crate) fn uses_scene_lifecycle(&self) -> bool {
++        self.scene_lifecycle
++    }
++
++    pub(crate) fn window_scene(&self) -> Option<Retained<UIWindowScene>> {
++        self.window_scene.clone()
++    }
++
++    pub(crate) fn notification_scene(
++        notification: &NSNotification,
++    ) -> Option<Retained<UIWindowScene>> {
++        let object = unsafe { notification.object() }?;
++        let is_window_scene: bool =
++            unsafe { msg_send![&object, isKindOfClass: UIWindowScene::class()] };
++        if !is_window_scene {
++            return None;
++        }
++        // SAFETY: The notification object was checked to be a UIWindowScene.
++        Some(unsafe { Retained::cast(object) })
++    }
++
++    fn is_window_scene(&self, scene: &UIWindowScene) -> bool {
++        self.window_scene.as_ref().is_some_and(|current| std::ptr::eq(&**current, scene))
++    }
++
++    fn scene_windows(scene: &UIWindowScene) -> Vec<Retained<WinitUIWindow>> {
++        unsafe { scene.windows() }
++            .iter_retained()
++            .filter_map(|window| {
++                if window.is_kind_of::<WinitUIWindow>() {
++                    // SAFETY: The window's concrete class was checked above.
++                    Some(unsafe { Retained::cast(window) })
++                } else {
++                    None
++                }
++            })
++            .collect()
++    }
++
++    pub(crate) fn scene_connected(mtm: MainThreadMarker, scene: Retained<UIWindowScene>) {
++        if !Self::get_mut(mtm).uses_scene_lifecycle() {
++            return;
++        }
++        if unsafe { scene.session().role() }.as_ref()
++            != unsafe { UIWindowSceneSessionRoleApplication }
++        {
++            return;
++        }
++        let mut this = Self::get_mut(mtm);
++        if this.window_scene.is_some() || this.has_terminated() {
++            return;
++        }
++        this.window_scene = Some(scene.clone());
++        let windows = mem::take(&mut this.disconnected_windows);
++        let first_connection = !this.has_launched();
++        drop(this);
++
++        let windows: Vec<_> = windows
++            .into_iter()
++            .filter_map(|(window, hidden, key)| window.load().map(|window| (window, hidden, key)))
++            .collect();
++        // UIKit may already have resigned the key window before posting DidDisconnect.
++        let key_window = windows
++            .iter()
++            .position(|(_, hidden, key)| *key && !hidden)
++            .or_else(|| windows.iter().position(|(_, hidden, _)| !hidden));
++        for (index, (window, hidden, _)) in windows.into_iter().enumerate() {
++            unsafe { window.setWindowScene(Some(&scene)) };
++            window.setFrame(unsafe { scene.coordinateSpace() }.bounds());
++            if key_window == Some(index) {
++                window.makeKeyAndVisible();
++            } else {
++                window.setHidden(hidden);
++            }
++        }
++        if first_connection {
++            did_finish_launching(mtm);
++        }
++    }
++
++    pub(crate) fn scene_activated(mtm: MainThreadMarker, scene: &UIWindowScene) {
++        let mut this = Self::get_mut(mtm);
++        if !this.is_window_scene(scene) || this.scene_active || !this.has_launched() {
++            return;
++        }
++        this.scene_active = true;
++        drop(this);
++        handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
++    }
++
++    pub(crate) fn scene_deactivated(mtm: MainThreadMarker, scene: &UIWindowScene) {
++        let mut this = Self::get_mut(mtm);
++        if !this.is_window_scene(scene) || !this.scene_active {
++            return;
++        }
++        this.scene_active = false;
++        drop(this);
++        handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Suspended));
++    }
++
++    pub(crate) fn scene_occluded(mtm: MainThreadMarker, scene: &UIWindowScene, occluded: bool) {
++        if !Self::get_mut(mtm).is_window_scene(scene) {
++            return;
++        }
++        let events = Self::scene_windows(scene).into_iter().map(|window| {
++            EventWrapper::StaticEvent(Event::WindowEvent {
++                window_id: RootWindowId(window.id()),
++                event: WindowEvent::Occluded(occluded),
++            })
++        });
++        handle_nonuser_events(mtm, events);
++    }
++
++    pub(crate) fn scene_disconnected(mtm: MainThreadMarker, scene: &UIWindowScene) {
++        if !Self::get_mut(mtm).is_window_scene(scene) {
++            return;
++        }
++        Self::scene_deactivated(mtm, scene);
++        Self::scene_occluded(mtm, scene, true);
++        let windows = Self::scene_windows(scene);
++        let mut this = Self::get_mut(mtm);
++        this.disconnected_windows = windows
++            .iter()
++            .map(|window| (Weak::new(&**window), window.isHidden(), window.isKeyWindow()))
++            .collect();
++        this.window_scene = None;
++        drop(this);
++        for window in windows {
++            window.setHidden(true);
++            unsafe { window.setWindowScene(None) };
++        }
+     }
+ 
+     fn state(&self) -> &AppStateImpl {
+@@ -725,20 +875,33 @@
+     let mtm = MainThreadMarker::from(application);
+ 
+     let mut events = Vec::new();
+-    #[allow(deprecated)]
+-    for window in application.windows().iter() {
+-        if window.is_kind_of::<WinitUIWindow>() {
+-            // SAFETY: We just checked that the window is a `winit` window
+-            let window = unsafe {
+-                let ptr: *const UIWindow = window;
+-                let ptr: *const WinitUIWindow = ptr.cast();
+-                &*ptr
+-            };
+-            events.push(EventWrapper::StaticEvent(Event::WindowEvent {
+-                window_id: RootWindowId(window.id()),
+-                event: WindowEvent::Destroyed,
+-            }));
+-        }
++    let this = AppState::get_mut(mtm);
++    let windows = if this.uses_scene_lifecycle() {
++        let mut windows =
++            this.window_scene.as_deref().map(AppState::scene_windows).unwrap_or_default();
++        windows.extend(this.disconnected_windows.iter().filter_map(|(window, _, _)| window.load()));
++        windows
++    } else {
++        #[allow(deprecated)]
++        application
++            .windows()
++            .iter_retained()
++            .filter_map(|window| {
++                if window.is_kind_of::<WinitUIWindow>() {
++                    // SAFETY: The window's concrete class was checked above.
++                    Some(unsafe { Retained::cast(window) })
++                } else {
++                    None
++                }
++            })
++            .collect()
++    };
++    drop(this);
++    for window in windows {
++        events.push(EventWrapper::StaticEvent(Event::WindowEvent {
++            window_id: RootWindowId(window.id()),
++            event: WindowEvent::Destroyed,
++        }));
+     }
+     handle_nonuser_events(mtm, events);
+ 
+@@ -877,6 +1040,9 @@
+ }
+ 
+ os_capabilities! {
++    #[allow(unused)]
++    scene_lifecycle_err_msg: "UIWindowScene",
++    scene_lifecycle: 13-0,
+     /// <https://developer.apple.com/documentation/uikit/uiview/2891103-safeareainsets?language=objc>
+     #[allow(unused)] // error message unused
+     safe_area_err_msg: "-[UIView safeAreaInsets]",
+--- a/src/platform_impl/ios/event_loop.rs
++++ b/src/platform_impl/ios/event_loop.rs
+@@ -6,20 +6,23 @@
+ 
+ use core_foundation::base::{CFIndex, CFRelease};
+ use core_foundation::runloop::{
+-    kCFRunLoopAfterWaiting, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes,
+-    kCFRunLoopExit, CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopAddSource, CFRunLoopGetMain,
++    kCFRunLoopAfterWaiting, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes, kCFRunLoopExit,
++    CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopAddSource, CFRunLoopGetMain,
+     CFRunLoopObserverCreate, CFRunLoopObserverRef, CFRunLoopSourceContext, CFRunLoopSourceCreate,
+     CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
+ };
+ use objc2::rc::Retained;
+ use objc2::{msg_send_id, ClassType};
+-use objc2_foundation::{MainThreadMarker, NSNotificationCenter, NSObject};
++use objc2_foundation::{ns_string, MainThreadMarker, NSBundle, NSNotificationCenter, NSObject};
+ use objc2_ui_kit::{
+     UIApplication, UIApplicationDidBecomeActiveNotification,
+     UIApplicationDidEnterBackgroundNotification, UIApplicationDidFinishLaunchingNotification,
+     UIApplicationDidReceiveMemoryWarningNotification, UIApplicationMain,
+     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
+-    UIApplicationWillTerminateNotification, UIDevice, UIScreen, UIUserInterfaceIdiom,
++    UIApplicationWillTerminateNotification, UIDevice, UISceneDidActivateNotification,
++    UISceneDidDisconnectNotification, UISceneDidEnterBackgroundNotification,
++    UISceneWillConnectNotification, UISceneWillDeactivateNotification,
++    UISceneWillEnterForegroundNotification, UIScreen, UIUserInterfaceIdiom,
+ };
+ 
+ use crate::error::EventLoopError;
+@@ -51,6 +54,9 @@
+     }
+ 
+     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
++        if let Some(scene) = AppState::get_mut(self.mtm).window_scene() {
++            return Some(MonitorHandle::new(unsafe { scene.screen() }));
++        }
+         #[allow(deprecated)]
+         Some(MonitorHandle::new(UIScreen::mainScreen(self.mtm)))
+     }
+@@ -150,6 +156,7 @@
+     _did_enter_background_observer: Retained<NSObject>,
+     _will_terminate_observer: Retained<NSObject>,
+     _did_receive_memory_warning_observer: Retained<NSObject>,
++    _scene_observers: Vec<Retained<NSObject>>,
+ }
+ 
+ #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+@@ -177,13 +184,24 @@
+         setup_control_flow_observers();
+ 
+         let center = unsafe { NSNotificationCenter::defaultCenter() };
++        let supports_scenes = app_state::os_capabilities().scene_lifecycle;
++        let scene_lifecycle = supports_scenes
++            && unsafe {
++                NSBundle::mainBundle()
++                    .objectForInfoDictionaryKey(ns_string!("UIApplicationSceneManifest"))
++                    .is_some()
++            };
++        AppState::get_mut(mtm).set_scene_lifecycle(scene_lifecycle);
+ 
+         let _did_finish_launching_observer = create_observer(
+             &center,
+             // `application:didFinishLaunchingWithOptions:`
+             unsafe { UIApplicationDidFinishLaunchingNotification },
+             move |_| {
+-                app_state::did_finish_launching(mtm);
++                // A scene-based app cannot create its window until UIKit connects a scene.
++                if !AppState::get_mut(mtm).uses_scene_lifecycle() {
++                    app_state::did_finish_launching(mtm);
++                }
+             },
+         );
+         let _did_become_active_observer = create_observer(
+@@ -191,7 +209,9 @@
+             // `applicationDidBecomeActive:`
+             unsafe { UIApplicationDidBecomeActiveNotification },
+             move |_| {
+-                app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
++                if !AppState::get_mut(mtm).uses_scene_lifecycle() {
++                    app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
++                }
+             },
+         );
+         let _will_resign_active_observer = create_observer(
+@@ -199,7 +219,12 @@
+             // `applicationWillResignActive:`
+             unsafe { UIApplicationWillResignActiveNotification },
+             move |_| {
+-                app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Suspended));
++                if !AppState::get_mut(mtm).uses_scene_lifecycle() {
++                    app_state::handle_nonuser_event(
++                        mtm,
++                        EventWrapper::StaticEvent(Event::Suspended),
++                    );
++                }
+             },
+         );
+         let _will_enter_foreground_observer = create_observer(
+@@ -207,6 +232,9 @@
+             // `applicationWillEnterForeground:`
+             unsafe { UIApplicationWillEnterForegroundNotification },
+             move |notification| {
++                if AppState::get_mut(mtm).uses_scene_lifecycle() {
++                    return;
++                }
+                 let app = unsafe { notification.object() }.expect(
+                     "UIApplicationWillEnterForegroundNotification to have application object",
+                 );
+@@ -221,6 +249,9 @@
+             // `applicationDidEnterBackground:`
+             unsafe { UIApplicationDidEnterBackgroundNotification },
+             move |notification| {
++                if AppState::get_mut(mtm).uses_scene_lifecycle() {
++                    return;
++                }
+                 let app = unsafe { notification.object() }.expect(
+                     "UIApplicationDidEnterBackgroundNotification to have application object",
+                 );
+@@ -254,6 +285,67 @@
+                 );
+             },
+         );
++
++        let _scene_observers = if scene_lifecycle {
++            vec![
++                create_observer(
++                    &center,
++                    unsafe { UISceneWillConnectNotification },
++                    move |notification| {
++                        if let Some(scene) = AppState::notification_scene(notification) {
++                            AppState::scene_connected(mtm, scene);
++                        }
++                    },
++                ),
++                create_observer(
++                    &center,
++                    unsafe { UISceneDidActivateNotification },
++                    move |notification| {
++                        if let Some(scene) = AppState::notification_scene(notification) {
++                            AppState::scene_activated(mtm, &scene);
++                        }
++                    },
++                ),
++                create_observer(
++                    &center,
++                    unsafe { UISceneWillDeactivateNotification },
++                    move |notification| {
++                        if let Some(scene) = AppState::notification_scene(notification) {
++                            AppState::scene_deactivated(mtm, &scene);
++                        }
++                    },
++                ),
++                create_observer(
++                    &center,
++                    unsafe { UISceneWillEnterForegroundNotification },
++                    move |notification| {
++                        if let Some(scene) = AppState::notification_scene(notification) {
++                            AppState::scene_occluded(mtm, &scene, false);
++                        }
++                    },
++                ),
++                create_observer(
++                    &center,
++                    unsafe { UISceneDidEnterBackgroundNotification },
++                    move |notification| {
++                        if let Some(scene) = AppState::notification_scene(notification) {
++                            AppState::scene_occluded(mtm, &scene, true);
++                        }
++                    },
++                ),
++                create_observer(
++                    &center,
++                    unsafe { UISceneDidDisconnectNotification },
++                    move |notification| {
++                        if let Some(scene) = AppState::notification_scene(notification) {
++                            AppState::scene_disconnected(mtm, &scene);
++                        }
++                    },
++                ),
++            ]
++        } else {
++            Vec::new()
++        };
+ 
+         Ok(EventLoop {
+             mtm,
+@@ -267,6 +359,7 @@
+             _did_enter_background_observer,
+             _will_terminate_observer,
+             _did_receive_memory_warning_observer,
++            _scene_observers,
+         })
+     }
+ 
+--- a/src/platform_impl/ios/mod.rs
++++ b/src/platform_impl/ios/mod.rs
+@@ -43,10 +43,17 @@
+ pub struct KeyEventExtra {}
+ 
+ #[derive(Debug)]
+-pub enum OsError {}
++pub enum OsError {
++    SceneUnavailable,
++}
+ 
+ impl fmt::Display for OsError {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        write!(f, "os error")
++        match self {
++            Self::SceneUnavailable => write!(
++                f,
++                "create iOS windows after a scene connects, from ApplicationHandler::resumed"
++            ),
++        }
+     }
+ }
+--- a/src/platform_impl/ios/window.rs
++++ b/src/platform_impl/ios/window.rs
+@@ -10,7 +10,7 @@
+ };
+ use objc2_ui_kit::{
+     UIApplication, UICoordinateSpace, UIResponder, UIScreen, UIScreenOverscanCompensation,
+-    UIViewController, UIWindow,
++    UIViewController, UIWindow, UIWindowScene,
+ };
+ use tracing::{debug, warn};
+ 
+@@ -79,11 +79,23 @@
+         window_attributes: &WindowAttributes,
+         frame: CGRect,
+         view_controller: &UIViewController,
++        scene: Option<&UIWindowScene>,
+     ) -> Retained<Self> {
+-        let this: Retained<Self> = unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
++        let this: Retained<Self> = if let Some(scene) = scene {
++            let window: Retained<Self> =
++                unsafe { msg_send_id![mtm.alloc(), initWithWindowScene: scene] };
++            window.setFrame(frame);
++            window
++        } else {
++            unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] }
++        };
+ 
+         this.setRootViewController(Some(view_controller));
+ 
++        // The scene owns its display; setScreen is only valid for legacy windows.
++        if scene.is_some() {
++            return this;
++        }
+         match window_attributes.fullscreen.clone().map(Into::into) {
+             Some(Fullscreen::Exclusive(ref video_mode)) => {
+                 let monitor = video_mode.monitor();
+@@ -299,6 +311,18 @@
+ 
+     pub(crate) fn set_fullscreen(&self, monitor: Option<Fullscreen>) {
+         let mtm = MainThreadMarker::new().unwrap();
++        if app_state::AppState::get_mut(mtm).uses_scene_lifecycle() {
++            // A scene's display and available size are assigned by UIKit. Moving its
++            // window to a UIScreen or using full screen bounds breaks resizable scenes.
++            if let Some(scene) = unsafe { self.window.windowScene() } {
++                if monitor.is_some() {
++                    self.window.setFrame(unsafe { scene.coordinateSpace() }.bounds());
++                } else {
++                    warn!("`Window::set_fullscreen(None)` ignored on iOS");
++                }
++            }
++            return;
++        }
+         let uiscreen = match &monitor {
+             Some(Fullscreen::Exclusive(video_mode)) => {
+                 let uiscreen = video_mode.monitor.ui_screen(mtm);
+@@ -399,8 +423,12 @@
+     }
+ 
+     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
++        let mtm = MainThreadMarker::new().unwrap();
++        if app_state::AppState::get_mut(mtm).uses_scene_lifecycle() {
++            return Some(self.current_monitor_inner());
++        }
+         #[allow(deprecated)]
+-        Some(MonitorHandle::new(UIScreen::mainScreen(MainThreadMarker::new().unwrap())))
++        Some(MonitorHandle::new(UIScreen::mainScreen(mtm)))
+     }
+ 
+     pub fn id(&self) -> WindowId {
+@@ -487,16 +515,32 @@
+ 
+         // TODO: transparency, visible
+ 
++        let state = app_state::AppState::get_mut(mtm);
++        let scene = state.window_scene();
++        if state.uses_scene_lifecycle() && scene.is_none() {
++            return Err(os_error!(super::OsError::SceneUnavailable));
++        }
++        drop(state);
+         #[allow(deprecated)]
+-        let main_screen = UIScreen::mainScreen(mtm);
++        let main_screen = scene
++            .as_ref()
++            .map(|scene| unsafe { scene.screen() })
++            .unwrap_or_else(|| UIScreen::mainScreen(mtm));
+         let fullscreen = window_attributes.fullscreen.clone().map(Into::into);
+-        let screen = match fullscreen {
+-            Some(Fullscreen::Exclusive(ref video_mode)) => video_mode.monitor.ui_screen(mtm),
+-            Some(Fullscreen::Borderless(Some(ref monitor))) => monitor.ui_screen(mtm),
+-            Some(Fullscreen::Borderless(None)) | None => &main_screen,
++        let screen = if scene.is_some() {
++            &main_screen
++        } else {
++            match fullscreen {
++                Some(Fullscreen::Exclusive(ref video_mode)) => video_mode.monitor.ui_screen(mtm),
++                Some(Fullscreen::Borderless(Some(ref monitor))) => monitor.ui_screen(mtm),
++                Some(Fullscreen::Borderless(None)) | None => &main_screen,
++            }
+         };
+ 
+-        let screen_bounds = screen.bounds();
++        let screen_bounds = scene
++            .as_ref()
++            .map(|scene| unsafe { scene.coordinateSpace() }.bounds())
++            .unwrap_or_else(|| screen.bounds());
+ 
+         let frame = match window_attributes.inner_size {
+             Some(dim) => {
+@@ -516,7 +560,8 @@
+             view.isKindOfClass(class!(CAMetalLayer)) || view.isKindOfClass(class!(CAEAGLLayer));
+ 
+         let view_controller = WinitViewController::new(mtm, &window_attributes, &view);
+-        let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
++        let window =
++            WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller, scene.as_deref());
+ 
+         app_state::set_key_window(mtm, &window);
+ 
