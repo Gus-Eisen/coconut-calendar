@@ -325,7 +325,10 @@ repeat steps and rules below are unchanged; the old creation forms were:
   date is hard to pick on the spot. The form always stores `interval: 1` and
   `until: None`. `Recurrence::from_states(states, start)` reads the two steps
   as `[Enumerator, Number]`, and `Event::from_states` splits them off with
-  `[timing @ .., Enumerator, _]` (the Regular form has no such steps).
+  `[timing @ .., Enumerator, _]` (the Regular form has no such steps; since
+  2026-12-22 its Start Time and End Time are Enumerators too, so
+  `Event::from_states` matches `[Number, Enumerator, Enumerator]` and
+  `[Enumerator, Enumerator]` first and treats them as timing).
 - Older events keep an `interval` above 1 or an `until` date: they still pass
   `is_valid`, still show it (for example "Every 2 weeks", "Ends: On 30 Jun
   2027"), and still stop on the until date. Saving Change repeat on such an
@@ -611,7 +614,7 @@ Helpers for the new-event forms:
 | `date` | `fn date(input: &str) -> Option<NaiveDate>` | Reads a `DD-MM` date as the first such date on or after today (`Timing::today()`): `date_from(input, today)`. Used for every first date (Date, First Day). `None` if the input isn't a valid date. |
 | `date_from` | `fn date_from(input: &str, earliest: NaiveDate) -> Option<NaiveDate>` | Reads a `DD-MM` date as the first such date on or after `earliest`: it tries `earliest`'s year, then the next year. `None` if neither gives a valid date on or after `earliest` (e.g. `29-02` when the next 29 February is more than a year away). |
 | `time` | `fn time(input: &str, after: Option<NaiveTime>, later_day: bool) -> Result<NaiveTime, &'static str>` | Reads a clock time after trim, case-insensitive. Accepts 12-hour forms such as `9:30 AM`, `9:30am`, `9:30 pm` and `9am` (missing minutes mean `:00`; hour 1–12; `12 AM` is 00:00, `12 PM` is 12:00) 24-hour `21:30` or `09:30` (hour 0–23, no meridiem), and 3 or 4 digits with no colon whose last two are the minutes, with or without a meridiem (`930` and `0930` are 09:30, `2130` is 21:30, `930pm` is 21:30, `1230am` is 00:30; hour 0–23 without a meridiem, 1–12 with one). A bare 1–2 digit number such as `9` is ambiguous and invalid. `Err("Type a time like 9:30 AM or 9:30 PM.")` if unreadable (e.g. `13:00 pm`, `9:75`, `960`, `2400`, `1330pm`); the form shows the error as-is. With `after` (End Time passes the start; Start Time passes `None`), a time with no meridiem, hour 1–12 and no leading zero (`130`, `1:30`, `1000`; not `0130` or `01:30`) is AM or PM, whichever comes first on the clock after `after`, wrapping past midnight; if either equals `after`, that one is used, so the equal-time error still shows. With `later_day` (Change time's End Date is after the start date), such a time is `Err("Add AM or PM, like 10:00 AM.")` instead. A typed AM/PM, an hour of 0 or 13–23, or a leading zero means exactly what was typed. |
-| `from_states` | `fn from_states(states: &[State], day: Option<NaiveDate>) -> Option<Event>` | Builds an `Event` from a new-event form's inputs, in the device's time zone. The app opens only the Regular form; the reader still accepts the old all-day and repeating shapes. Every form ends with Location, Info and Link; those are stored with `optional`. With `Some(day)` (the Day view's Create Event), the form skipped Date / First Day and the event starts on `day`, via `Timing::from_start`. With `None` (the month's Create Event), it reads Date / First Day with `Timing::from_states`. Sets `deleted: false`. `None` if the timing reader returns `None` (a stale or invalid timing answer); it never panics on form input. It only ever reads form inputs, never AIR data. |
+| `from_states` | `fn from_states(states: &[State], day: Option<NaiveDate>) -> Option<Event>` | Builds an `Event` from a new-event form's inputs, in the device's time zone. The app opens only the Regular form; the reader still accepts the old all-day and repeating shapes. Every form ends with Location, Info and Link; those are stored with `optional`. The Regular form's steps are matched explicitly, before the repeat split: `[Number(date), Enumerator(start), Enumerator(end)]` from the month and `[Enumerator(start), Enumerator(end)]` from a Day view, so its two time lists aren't mistaken for the repeat steps. With `Some(day)` (the Day view's Create Event), the form skipped Date / First Day and the event starts on `day`, via `Timing::from_start`. With `None` (the month's Create Event), it reads Date / First Day with `Timing::from_states`. Sets `deleted: false`. `None` if the timing reader returns `None` (a stale or invalid timing answer); it never panics on form input. It only ever reads form inputs, never AIR data. |
 | `optional` | `fn optional(input: &str) -> Option<String>` | Trims a text. Returns `None` if it's empty. The forms and `apply` both use it, so they share one rule. |
 
 Helpers for occurrences (`date` is always an occurrence's original date). They
@@ -649,7 +652,9 @@ compare with a rule a form built).
 | `is_valid` | `fn is_valid(&self) -> bool` | `AllDay`: `last_day` is on or after `first_day`. `Timed`: both times can be worked out in `time_zone`, and `end` is after `start`. `apply` and both forms use this one rule. |
 | `from_times` | `fn from_times(date: NaiveDate, start: NaiveTime, end: NaiveTime, time_zone: Tz) -> Option<Timing>` | The regular form's timing: ends on `date`, or the next day if `end` is earlier than `start`. `None` if they're equal. Callers still check `is_valid`. |
 | `from_states` | `fn from_states(states: &[State], time_zone: Tz) -> Option<Timing>` | Reads a form's Date or First Day with `Event::date`, then the rest with `from_start`. Used by the month's Create Event and by Change time. `None` if Date doesn't parse or `from_start` returns `None`. |
-| `from_start` | `fn from_start(day: NaiveDate, states: &[State], time_zone: Tz) -> Option<Timing>` | Reads the timing steps after Date or First Day, starting on `day` as-is (year included): Last Day (`AllDay`, `State::Number`, by `Event::date_from` from `day`); Start Time and End Time (`State::Text`, the end read with `Event::time(end, Some(start))`, then the overnight rule of `from_times`); or Start Time, End Date and End Time (Change time; times are `State::Text`, End Date is `State::Number` by `Event::date_from` from `day`; End Time is read with `later_day` = End Date after `day`, as its validator did). The Day view's Create Event already has the date, so its forms skip Date / First Day and call this. It re-runs every check the steps make, because a step isn't guaranteed to be re-checked when an earlier answer changes (pelican_ui does re-validate on navigation today, but that's undocumented): End Date / Last Day must resolve at most 28 days after `day`, both times must parse with the same `after` / `later_day` as their steps, the overnight rule's times must differ, and the result must pass `is_valid`. `None` if any check fails; never panics (step 4m). |
+| `from_start` | `fn from_start(day: NaiveDate, states: &[State], time_zone: Tz) -> Option<Timing>` | Reads the timing steps after Date or First Day, starting on `day` as-is (year included): Last Day (`AllDay`, `State::Number`, by `Event::date_from` from `day`); Start Time and End Time as two `State::Enumerator` indexes (the new-event form: decoded by `TimeList::Start.time` and `TimeList::End.time`, then the overnight rule of `from_times`; equal times give `None`); Start Time and End Time as `State::Text` (the request form: the end read with `Event::time(end, Some(start))`, then the same overnight rule); or Start Time, End Date and End Time (Change time; times are `State::Text`, End Date is `State::Number` by `Event::date_from` from `day`; End Time is read with `later_day` = End Date after `day`, as its validator did). The Day view's Create Event already has the date, so its forms skip Date / First Day and call this. It re-runs every check the steps make, because a step isn't guaranteed to be re-checked when an earlier answer changes (pelican_ui does re-validate on navigation today, but that's undocumented): End Date / Last Day must resolve at most 28 days after `day`, both times must parse with the same `after` / `later_day` as their steps, the overnight rule's times must differ, and the result must pass `is_valid`. `None` if any check fails; never panics (step 4m). |
+| `TimeList::time` | `fn time(self, index: usize) -> NaiveTime` | The one mapping behind the new-event form's Start Time and End Time lists (`TimeList::Start` / `TimeList::End`): index 0 is 9:00 AM for Start and 9:30 AM for End, each later index is 15 minutes on, wrapping at midnight, so 96 choices cover the whole day (Start's last is 8:45 AM, End's is 9:15 AM). The list's labels (`Timing::format_time`, e.g. "9:00 AM", "12:15 AM", "12:00 PM") and the decoding of a chosen `State::Enumerator` index both come from it. |
+| `TimeList::step` | `fn step(self) -> FormItem` | The list's `FormItem::enumerator` ("Start Time" / "End Time"): a scrollable single-select page that opens on index 0. chk gives an enumerator no validator, so Continue is never off; the choices are checked together at the review and save (`Timing::from_start`). |
 | `in_zone` | `fn in_zone(&self, zone: Tz) -> Option<(NaiveDateTime, NaiveDateTime)>` | The start and end as clock times in `zone`. `None` for an all-day event. |
 | `covers` | `fn covers(&self, date: NaiveDate, zone: Tz) -> bool` | Whether any part of the event falls on `date` in `zone` (days are half-open). All-day events ignore `zone`. |
 
@@ -683,7 +688,7 @@ or conditional steps, so it is one field per page (UI: see 03):
 
 | Form | Steps |
 |------|-------|
-| Regular (timed, no repeat) | Event Title, Date, Start Time, End Time, Location, Info, Link |
+| Regular (timed, no repeat) | Event Title, Date, Start Time, End Time, Location, Info, Link (Start Time and End Time are quarter-hour lists, not typed; see below) |
 
 This is the only creation flow. From a Day view, Date is skipped and the start
 is that day (the full `NaiveDate`, year included, never re-parsed from
@@ -708,7 +713,26 @@ Times?: 9 and 8) and Repeating All-Day (All-day plus the same two: 8 and 7).
 The code is now `NewEvent::form` only. `Event::from_states` and the `Timing`
 and `Recurrence` readers stay generic and still read those shapes.
 
-- Dates are `DD-MM` (`Event::date`) on the number keypad. Start Time and
+- **Creation form time lists (2026-12-22).** The Regular form's Start Time and
+  End Time are not typed. Each is a scrollable single-select list
+  (`FormItem::enumerator`, via `TimeList::step`) of 96 quarter-hour choices
+  with 12-hour AM/PM labels ("9:00 AM", "12:15 AM", "12:00 PM"). Start opens
+  on 9:00 AM and runs to 8:45 AM; End opens on 9:30 AM and runs to 9:15 AM,
+  both wrapping at midnight. One mapping (`TimeList::time`) makes the labels
+  and decodes the chosen index. The overnight rule below is unchanged: an End
+  Time earlier than Start Time means the next day. End Time equal to Start
+  Time (reachable: for example Start 10:00 AM and End 10:00 AM)
+  can't be refused at the step, because chk gives an enumerator no validator.
+  It and any timing that `Timing::is_valid` rejects (a resolved end that isn't
+  after the resolved start; the existing DST rules are unchanged: a clock time
+  that doesn't exist moves forward one hour, and a repeated one uses the
+  first) are caught at the review ("Go back and check the dates and times.") and at
+  Continue ("Event not saved."). **Only creation changed.** Change time
+  (Start Time and End Time) and the request form keep the typed steps and
+  rules below, so exact-minute times such as 9:07 AM can still be set there;
+  an existing event's times are never rounded to a quarter hour.
+- Dates are `DD-MM` (`Event::date`) on the number keypad. In Change time and
+  the request form, Start Time and
   End Time are text steps (`FormItem::text`, placeholder "9:30 AM"): chk's
   time keypad is a four-digit `HH:MM` pad with no letters. `Event::time`
   accepts 12-hour forms (`9:30 AM`, `9:30pm`, `9am`), 24-hour `21:30`, and
@@ -725,8 +749,9 @@ and `Recurrence` readers stay generic and still read those shapes.
 - The new-event forms have no End Date step (Gus, 2026-11-16). The end date
   is worked out from End Time: if End Time is later than Start Time, the event
   ends on Date; if it's earlier, the event ends the next day (11:00 PM to 1:00 AM
-  is an overnight event). An End Time equal to Start Time is an error ("Must
-  be different from the start."). So a timed event made with this form lasts
+  is an overnight event). An End Time equal to Start Time is an error: the
+  request form's typed step says "Must be different from the start."; the
+  new-event form's lists can't say it, so the review and save refuse it. So a timed event made with this form lasts
   under 24 hours. Longer timed events are made by changing the end with
   Change time (UI: see 09), which keeps its End Date step; events with set
   hours on several days are a daily repeating event (step 3a); and whole days
@@ -750,7 +775,9 @@ and `Recurrence` readers stay generic and still read those shapes.
   times."; Continue saves nothing and opens the Success page with an error icon
   and "Event not saved." (chk can't keep you on a review that has a Success
   page after it).
-- Date and time inputs can't be pre-filled, so End Time is typed every time.
+- Date and time inputs can't be pre-filled, so End Time is typed every time in
+  Change time and the request form. The new-event form's lists open on 9:00 AM
+  and 9:30 AM instead, and nothing is typed.
 - The review shows the full end date and time, so a wrong overnight guess is
   caught before saving.
 - The new-event forms have no Category step: every new event is `Personal`, and
@@ -2051,7 +2078,9 @@ end of this section). The open questions in sections 2 and 4 still stand.
   user is 12-hour. Review tables, save messages and the detail Time row
   use `Timing::format_time` (`"%-I:%M %p"`, e.g. "9:30 AM", "11:00 PM").
   List rows use `Timing::format_short_time`, which drops ":00" on the hour
-  ("11 PM", "9:30 PM"). Start Time and End Time are text steps
+  ("11 PM", "9:30 PM"). In the new-event form, Start Time and End Time are
+  quarter-hour lists labelled with `format_time` (2026-12-22). In Change time
+  and the request form they are text steps
   (placeholder "9:30 AM") that accept 12-hour forms (`9:30 AM`, `9:30pm`,
   `9am`) and 24-hour `21:30` (`Event::time`); see Time input below.
   Storage stays chrono (`NaiveTime` / `NaiveDateTime`) and the contract

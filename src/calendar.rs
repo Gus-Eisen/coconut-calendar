@@ -201,6 +201,9 @@ impl Event {
             unreachable!()
         };
         let (timing, repeat) = match steps {
+            // The Regular form's two time lists end in Enumerators too, but they aren't a repeat.
+            [State::Number(_), State::Enumerator(_), State::Enumerator(_)]
+            | [State::Enumerator(_), State::Enumerator(_)] => (steps, &[][..]),
             [timing @ .., State::Enumerator(_), _] => steps.split_at(timing.len()),
             timing => (timing, &[][..]),
         };

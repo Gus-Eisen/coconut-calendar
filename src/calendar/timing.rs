@@ -1,4 +1,4 @@
-use chk::State;
+use chk::{FormItem, State};
 use chrono::offset::LocalResult;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -61,7 +61,8 @@ impl Timing {
     }
 
     /// Reads a form's timing steps: First Day and Last Day, Date, Start Time and End Time (the
-    /// overnight rule), or Change time's Date, Start Time, End Date and End Time. A step's
+    /// overnight rule; chosen from `TimeList`s in the new-event form, typed in the request
+    /// form), or Change time's typed Date, Start Time, End Date and End Time. A step's
     /// answer isn't checked again when an earlier one changes, so this makes the steps' checks
     /// again: `None` if any fails.
     pub fn from_states(states: &[State], time_zone: Tz) -> Option<Timing> {
@@ -80,6 +81,10 @@ impl Timing {
         let timing = match states {
             [State::Number(last_day)] => {
                 Timing::AllDay { first_day: day, last_day: end_date(last_day)? }
+            }
+            [State::Enumerator(start), State::Enumerator(end)] => {
+                let (start, end) = (TimeList::Start.time(*start), TimeList::End.time(*end));
+                Timing::from_times(day, start, end, time_zone)?
             }
             [State::Text(start), State::Text(end)] => {
                 let start = time(start, None, false)?;
@@ -185,5 +190,35 @@ impl Timing {
             LocalResult::Single(time) | LocalResult::Ambiguous(time, _) => Some(time.to_utc()),
             LocalResult::None => Self::instant(local.checked_add_signed(TimeDelta::hours(1))?, zone),
         }
+    }
+}
+
+/// The new-event form's Start Time or End Time list: every quarter hour of the day (96 choices),
+/// starting at 9:00 AM for Start and 9:30 AM for End, and wrapping at midnight. The list's labels
+/// and a chosen index both come from `time`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeList {
+    Start,
+    End,
+}
+
+impl TimeList {
+    pub fn time(self, index: usize) -> NaiveTime {
+        let first = match self {
+            TimeList::Start => 9 * 60,
+            TimeList::End => 9 * 60 + 30,
+        };
+        NaiveTime::MIN + TimeDelta::minutes(((first + index * 15) % (24 * 60)) as i64)
+    }
+
+    /// A single-choice page that opens on the first choice. chk can't check it, so the choices
+    /// are checked together when the form is reviewed and saved (`Timing::from_start`).
+    pub fn step(self) -> FormItem {
+        let labels: Vec<String> = (0..96).map(|index| Timing::format_time(self.time(index))).collect();
+        let title = match self {
+            TimeList::Start => "Start Time",
+            TimeList::End => "End Time",
+        };
+        FormItem::enumerator(title, labels.iter().map(|label| (label.as_str(), "")).collect())
     }
 }

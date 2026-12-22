@@ -5,10 +5,9 @@ use chk::{
 use chrono::NaiveDate;
 use ramp::prism::air::Instance;
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Event, EventRecord, Settings, Timing};
+use crate::{Event, EventRecord, Settings, TimeList, Timing};
 
 use super::DayScreen;
 use super::schedule::{ChangeRepeat, ChangeTime, FormTimes};
@@ -39,12 +38,8 @@ impl NewEvent {
             (Icons::Checkmark, format!("Event saved for {date} at {time}"))
         };
 
-        let times = Rc::new(RefCell::new(FormTimes::starting(day)));
-        let mut timing = vec![
-            FormTimes::start_step("Start Time", times.clone()),
-            FormTimes::end_time_step(times.clone(), Timing::device_zone()),
-        ];
-        if day.is_none() { timing.insert(0, FormTimes::date_step("Date", times.clone())); }
+        let mut timing = vec![TimeList::Start.step(), TimeList::End.step()];
+        if day.is_none() { timing.insert(0, FormTimes::date_step("Date", Rc::default())); }
 
         // chk cuts long titles short, so the review has a short title.
         let review = Review::new("New Event Review", review);
