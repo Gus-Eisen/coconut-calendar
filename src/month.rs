@@ -20,6 +20,8 @@ mod request;
 mod schedule;
 mod people;
 pub use people::PeopleScreen;
+mod today;
+pub use today::MonthPage;
 
 pub struct MonthScreen;
 impl MonthScreen {
@@ -45,13 +47,8 @@ impl MonthScreen {
                         Self::month_display(ctx, theme, &agenda, &settings, start, now, zone)
                     })
                     .collect();
-                let new_event = Box::new(move |_ctx: &mut Context, theme: &Theme| {
-                    Flow::from_form(NewEvent::picker(theme, settings.clone(), None))
-                });
-                PageType::root(
-                    "Calendar", vec![], months, None,
-                    Some(("Create Event".into(), new_event)), None,
-                )
+                // `MonthPage` adds the Create Event and Today bumper.
+                PageType::root("Calendar", vec![], months, None, None, None)
             },
         ))
     }
