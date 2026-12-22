@@ -104,6 +104,34 @@ impl TimeProposal {
     pub fn approvals(&self) -> &BTreeSet<Name> { &self.approvals }
 }
 
+/// The optional Location, Info and Link of a new event, as the Additional options page saves
+/// them. The default has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventDetails {
+    location: Option<String>,
+    info: Option<String>,
+    link: Option<String>,
+}
+
+impl EventDetails {
+    /// Reads the Additional options page: Location, Info and Link, each trimmed, blank as
+    /// `None`. `None` if the Link fails `Event::web_link`, so no invalid link is kept.
+    pub fn from_states(states: &[State]) -> Option<EventDetails> {
+        let [State::Text(location), State::Text(info), State::Text(link)] = states else {
+            unreachable!()
+        };
+        Some(EventDetails {
+            location: Event::optional(location),
+            info: Event::optional(info),
+            link: Event::web_link(link).ok()?,
+        })
+    }
+
+    pub fn location(&self) -> Option<&str> { self.location.as_deref() }
+    pub fn info(&self) -> Option<&str> { self.info.as_deref() }
+    pub fn link(&self) -> Option<&str> { self.link.as_deref() }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Event {
     title: String,
@@ -187,29 +215,23 @@ impl Event {
         }
     }
 
-    /// Reads the Regular new-event form: Title, then the Date list (none from a Day view), the
-    /// Start Time and End Time lists, and Location, Info and Link. It never repeats. Timed events
-    /// use the device's time zone. The category is always `Personal`; Change category edits it
-    /// afterwards. `dates` is the one the form was built with, so the Date index means the same
-    /// day it was shown as. `None` if the Date index or the timing fails its checks (see
-    /// `Timing::from_start`).
-    pub fn from_states(states: &[State], dates: DateScope) -> Option<Event> {
-        let [
-            State::Text(title), steps @ .., State::Text(location), State::Text(info),
-            State::Text(link),
-        ] = states else {
-            unreachable!()
-        };
+    /// Reads the Regular new-event form: Title, then the Date list (none from a Day view) and
+    /// the Start Time and End Time lists, with the `details` saved on Additional options. It
+    /// never repeats. Timed events use the device's time zone. The category is always
+    /// `Personal`; Change category edits it afterwards. `dates` is the one the form was built
+    /// with, so the Date index means the same day it was shown as. `None` if the Date index or
+    /// the timing fails its checks (see `Timing::from_start`).
+    pub fn from_states(states: &[State], dates: DateScope, details: &EventDetails) -> Option<Event> {
+        let [State::Text(title), steps @ ..] = states else { unreachable!() };
         let (day, times) = dates.read(steps)?;
         let timing = Timing::from_start(day, times, Timing::device_zone())?;
         Some(Event {
             title: title.trim().to_string(),
             timing,
-            location: Self::optional(location),
-            info: Self::optional(info),
+            location: details.location.clone(),
+            info: details.info.clone(),
             attendees: vec![],
-            // The Link step checked it, so it's never `Err` here.
-            link: Self::web_link(link).ok().flatten(),
+            link: details.link.clone(),
             recurrence: None,
             category: Category::Personal,
             time_proposals: vec![],

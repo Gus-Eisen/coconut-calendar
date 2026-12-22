@@ -613,7 +613,8 @@ Helpers for the new-event forms:
 | `date` | `fn date(input: &str) -> Option<NaiveDate>` | Reads a `DD-MM` date as the first such date on or after today (`Timing::today()`): `date_from(input, today)`. Used for every first date (Date, First Day). `None` if the input isn't a valid date. |
 | `date_from` | `fn date_from(input: &str, earliest: NaiveDate) -> Option<NaiveDate>` | Reads a `DD-MM` date as the first such date on or after `earliest`: it tries `earliest`'s year, then the next year. `None` if neither gives a valid date on or after `earliest` (e.g. `29-02` when the next 29 February is more than a year away). |
 | `time` | `fn time(input: &str, after: Option<NaiveTime>, later_day: bool) -> Result<NaiveTime, &'static str>` | Reads a clock time after trim, case-insensitive. Accepts 12-hour forms such as `9:30 AM`, `9:30am`, `9:30 pm` and `9am` (missing minutes mean `:00`; hour 1–12; `12 AM` is 00:00, `12 PM` is 12:00) 24-hour `21:30` or `09:30` (hour 0–23, no meridiem), and 3 or 4 digits with no colon whose last two are the minutes, with or without a meridiem (`930` and `0930` are 09:30, `2130` is 21:30, `930pm` is 21:30, `1230am` is 00:30; hour 0–23 without a meridiem, 1–12 with one). A bare 1–2 digit number such as `9` is ambiguous and invalid. `Err("Type a time like 9:30 AM or 9:30 PM.")` if unreadable (e.g. `13:00 pm`, `9:75`, `960`, `2400`, `1330pm`); the form shows the error as-is. With `after` (End Time passes the start; Start Time passes `None`), a time with no meridiem, hour 1–12 and no leading zero (`130`, `1:30`, `1000`; not `0130` or `01:30`) is AM or PM, whichever comes first on the clock after `after`, wrapping past midnight; if either equals `after`, that one is used, so the equal-time error still shows. With `later_day` (Change time's End Date is after the start date), such a time is `Err("Add AM or PM, like 10:00 AM.")` instead. A typed AM/PM, an hour of 0 or 13–23, or a leading zero means exactly what was typed. |
-| `from_states` | `fn from_states(states: &[State], dates: DateScope) -> Option<Event>` | Builds an `Event` from the Regular new-event form's inputs (the only creation form), in the device's time zone: `Text(title)`, the timing steps, then `Text` Location, Info and Link (stored with `optional`). The timing steps' shape is fixed by `dates`, not detected: `[Enumerator(date), Enumerator(start), Enumerator(end)]` for `DateScope::Window` (the month's Create Event) and `[Enumerator(start), Enumerator(end)]` for `DateScope::Day` (a Day view's). `DateScope::read` takes the start date off them, then `Timing::from_start` reads the two time lists. It never reads repeat steps: the event has no `recurrence` (Change repeat adds one). Sets `deleted: false`. `None` if the Date index is past the list or the timing reader returns `None` (a stale or invalid timing answer); it never panics on form input. It only ever reads form inputs, never AIR data. |
+| `from_states` | `fn from_states(states: &[State], dates: DateScope, details: &EventDetails) -> Option<Event>` | Builds an `Event` from the Regular new-event form's inputs (the only creation form), in the device's time zone: `Text(title)` then the timing steps only. Location, Info and Link are not in `states`: they are copied from `details`, the validated draft saved on Additional options (all `None` by default). The timing steps' shape is fixed by `dates`, not detected: `[Enumerator(date), Enumerator(start), Enumerator(end)]` for `DateScope::Window` (the month's Create Event) and `[Enumerator(start), Enumerator(end)]` for `DateScope::Day` (a Day view's). `DateScope::read` takes the start date off them, then `Timing::from_start` reads the two time lists. It never reads repeat steps: the event has no `recurrence` (Change repeat adds one). Sets `deleted: false`. `None` if the Date index is past the list or the timing reader returns `None` (a stale or invalid timing answer); it never panics on form input. It only ever reads form inputs, never AIR data. |
+| `EventDetails::from_states` | `fn from_states(states: &[State]) -> Option<EventDetails>` | Reads the Additional options page's `[Text(location), Text(info), Text(link)]`: Location and Info through `optional`, Link through `Event::web_link`. `None` if the Link is invalid, so no invalid link is kept. |
 | `optional` | `fn optional(input: &str) -> Option<String>` | Trims a text. Returns `None` if it's empty. The forms and `apply` both use it, so they share one rule. |
 
 Helpers for occurrences (`date` is always an occurrence's original date). They
@@ -690,13 +691,45 @@ or conditional steps, so it is one field per page (UI: see 03):
 
 | Form | Steps |
 |------|-------|
-| Regular (timed, no repeat) | Event Title, Date, Start Time, End Time, Location, Info, Link (Date, Start Time and End Time are scrollable lists, not typed; see below) |
+| Regular (timed, no repeat) | Event Title, Date, Start Time, End Time (Date, Start Time and End Time are scrollable lists, not typed; see below), then the review and success pages |
 
 This is the only creation flow. From a Day view, Date is skipped and the start
 is that day (the full `NaiveDate`, year included, never re-parsed from
 `DD-MM`, so a day in the 13th month keeps its year; past days work). Start Time and End Time
-stay. Not counting the review and success pages, that's 7 steps from the month
-and 6 from a Day view.
+stay. Not counting the review and success pages, that's 4 required input steps
+from the month and 3 from a Day view. Location, Info and Link are no longer
+steps (changed 2026-12-22, Gus, from Jack's feedback); they are optional and
+live behind **Additional options** on the review (below).
+
+- **Additional options (2026-12-22).** The New Event Review has a visible
+  **Additional options** action button (labelled `QuickAction`, Edit icon)
+  under the table, built by `NewEvent::options`. It is static: the review shows
+  only the core answers (Title, Category, timing) and never the optional
+  values, because chk's `ReviewPage::on_change` caches the review and does not
+  rebuild it when the core answers are unchanged on return, so showing them
+  would go stale. The button is always there, on a normal review too; opening
+  it is optional and saves, creates and sends nothing. It opens one page,
+  **Additional options**, with Location, Info and Link together (an
+  `EditPage` from `Form::page`, built fresh on every tap and filled with the
+  draft's values at that moment). Link keeps the **Paste** action and is
+  validated by `Event::web_link` as below; Save is off until something changes
+  and while Link is invalid. Save (`EventDetails::from_states`) trims each
+  field, stores a blank as `None`, replaces the draft and returns to the
+  review (`EventScreen::back()` run inside the submit, because chk's edit pages
+  discard the `FormComplete` a submit returns). Back from the page uses
+  ordinary navigation and leaves the draft as it was. Reopening shows the saved
+  values, and Save with a field blanked clears it. Going back through the
+  required steps and forward to the review keeps the saved details.
+- **Creation draft.** The saved details live in one
+  `Rc<RefCell<EventDetails>>` made inside `NewEvent::form`, so each Create
+  Event tap starts with none and cancelling the whole form discards them. It is
+  shared only by the review's button and the form's submit and success
+  callbacks (chk calls them separately), and those read it when they run, never
+  a captured copy. `EventDetails` (`calendar.rs`, `Default` = all `None`) holds
+  `location`, `info` and `link` with getters; it is not serialized and adds no
+  AIR message or protocol change. Continue creates exactly one event
+  (`EventRecord::create`) carrying the draft's details, or `None` for all three
+  by default, with no extra messages.
 
 An all-day, repeating or repeating all-day event is made by saving the Regular
 event, then using **Change time** (Timed / All-day, UI: see 09, 10) and
@@ -704,7 +737,10 @@ event, then using **Change time** (Timed / All-day, UI: see 09, 10) and
 possible. The Last Day, End Date and 28-day rules below now apply through
 Change time.
 
-*History (obsolete as creation flows).* The month's Create Event used to open
+*History (obsolete as creation flows).* Until 2026-12-22 the Regular form also
+had Location, Info and Link as three required-to-pass steps after End Time (7
+steps from the month, 6 from a Day view), and `Event::from_states` read them
+from the last three answers. The month's Create Event used to open
 an **event-type picker**, a one-step `Form::flow` with a radio list
 (`FormItem::enumerator`) of Regular, All-Day, Repeating and Repeating All-Day,
 whose submit returned `FormComplete::Return`, popping the picker and pushing
@@ -712,8 +748,9 @@ the chosen form (UI: see 02, 04, 13). The other three forms were All-day
 (Event Title, First Day, Last Day, Location, Info, Link: 6 steps from the
 month, 5 from a Day view), Repeating (Regular plus Repeats and How Many
 Times?: 9 and 8) and Repeating All-Day (All-day plus the same two: 8 and 7).
-The code is now `NewEvent::form` only. `Event::from_states` reads only the
-Regular shape; `Timing::from_states` / `from_start` and `Recurrence::from_states`
+The code is now `NewEvent::form` only. `Event::from_states(states, dates,
+details)` reads only the Regular shape: Title and the timing steps from
+`states`, plus the saved `EventDetails`; `Timing::from_states` / `from_start` and `Recurrence::from_states`
 stay generic for Change time, Change repeat and the request form.
 
 - **Creation form Date list (2026-12-22).** From the month, Date is a
@@ -805,20 +842,23 @@ stay generic for Change time, Change repeat and the request form.
   caught before saving.
 - The new-event forms have no Category step: every new event is `Personal`, and
   Change category on the event detail page is the only way to reclassify it.
-- The review shows Title, Category (the default, `Personal`), the timing (Start,
-  End and Time zone), and Location, Info and Link if they're filled in.
+- The new-event review shows Title, Category (the default, `Personal`) and the
+  timing (Start, End and Time zone), plus the Additional options button; it
+  never shows Location, Info or Link (see Additional options above). The event
+  detail page shows them if filled in.
   (All-day events, made with Change time, have no time-zone row, because their
   dates are the same everywhere; UI: see 05.) Long values are shortened with "…" to fit
-  (`DayScreen::fit_label`). The Link step's placeholder is "Link (optional)".
-  A blank value is valid and stored as `None`. Otherwise it must be a web
+  (`DayScreen::fit_label`). On the Additional options page and Edit details,
+  a blank Link is valid and stored as `None`. Otherwise it must be a web
   address (`Event::web_link`): one token, an http or https scheme (`https://`
   is added if there is none; other schemes such as `mailto:` are refused), a
   host with a dot whose parts are letters, digits and hyphens and don't start
   or end with a hyphen, then an optional `:port` and path. Anything else shows
   "Enter a full link, like https://meet.google.com/abc" and turns Continue
-  off. It has a **Paste**
+  off. On the Additional options page it has a **Paste**
   action ("Paste clipboard") that puts the clipboard text into the field.
-  Edit details has no Paste.
+  Edit details has no Paste. No invalid link is kept: Save is off while it is
+  invalid, and `EventDetails::from_states` also returns `None` for one.
 - The success message names the start date and time ("Event saved for 23 Nov
   2026 at 9:00 AM"). Done returns to where Create Event was
   tapped: the month, or the Day view (UI: see 06).
@@ -1227,7 +1267,7 @@ split:
 
 | Screen | What it changes | How |
 |--------|-----------------|-----|
-| Edit details (UI: see 08) | Title, Location, Info, Link | One page (`Form::page` / `PageType::edit_and_display`) with a `FormItem::text_with_preset` for each field, filled with the current values. Save stays off until something changes and every field is valid. Link is checked with `Event::web_link`, the same as the Link step: an invalid link shows the same error and keeps Save off. A blank Link is stored as `None`, and a link without a scheme is saved with `https://`. Calls the setter for each changed field. On a repeating event, the existing Which Events? step covers the link like the other text fields. |
+| Edit details (UI: see 08) | Title, Location, Info, Link | One page (`Form::page` / `PageType::edit_and_display`) with a `FormItem::text_with_preset` for each field, filled with the current values. Save stays off until something changes and every field is valid. Link is checked with `Event::web_link`, the same as Additional options: an invalid link shows the same error and keeps Save off. A blank Link is stored as `None`, and a link without a scheme is saved with `https://`. Calls the setter for each changed field. On a repeating event, the existing Which Events? step covers the link like the other text fields. |
 | Change time (UI: see 09) | `timing` | A flow: Date, Start Time, End Date, End Time, then a review showing the current and new times. Step titles are plain ("Start Time", "End Time"): chk clips longer ones. Date is on or after today; End Date uses the same rule as Last Day (on or after the start, at most 28 days later). Start Time and End Time are text steps, same as the new-event forms, including End Time's AM/PM choice from the start when End Date is the start date. When End Date is later, an End Time with no AM/PM, an hour of 1–12 and no leading zero is an error, "Add AM or PM, like 10:00 AM." (start 9:30 PM, End Date the next day: `1000` is that error, `10am` is 10:00 AM, `1700` is 5:00 PM). Times are typed (12-hour, 24-hour, or without a colon, as in the new-event forms) and shown in 12-hour form in the event's own time zone (the `time_zone` in its `Timing`), and the review names it, e.g. "25 Nov 2026, 10:00 AM". An all-day event changed to timed uses the device's zone. Calls `set_timing`, unless the timing is unchanged. The review re-reads the answers with `Timing::from_states`; if a stale answer fails (step 4m), the review shows only "Go back and check the dates and times." and Continue sends nothing and stays on the review. For one occurrence (3b), Current is the occurrence's own time, there's no Until limit, and it calls `change_occurrence`. |
 | Change to all-day or timed (UI: see 10) | `timing` | A Timed / All-day picker (the current timing is in the first option's subtitle), then the matching timing flow. |
 | Change category or privacy (UI: see 11) | `category`, `private` | A one-step radio page: Personal / Work, or Not private / Private. The radio always starts on its first option, so the current value is shown as that option's subtitle. Calls `set_category` or `set_private`. |
@@ -2136,9 +2176,10 @@ end of this section). The open questions in sections 2 and 4 still stand.
   trimming, so an unchanged field sends nothing.
 - **Changing privacy.** Decided: 07 gets a Change privacy action that opens screen 11's privacy radio. The Figma mockup of 07 still needs the button added.
 - **One link.** Decided 2026-11-20 (Gus): one optional `link` replaces the
-  video link and the attachments. The new-event forms have a Link step after
-  Info, with a Paste action; Edit details edits it (no Paste); clearing it
-  means saving it blank.
+  video link and the attachments. The new-event form's Link is on the
+  Additional options page (it was a step after Info until 2026-12-22), with a
+  Paste action; Edit details edits it (no Paste); clearing it means saving it
+  blank.
 
 **Repeating events and exceptions**
 
@@ -2196,7 +2237,8 @@ end of this section). The open questions in sections 2 and 4 still stand.
   event under 24 hours shows on the month only on its start day, like Google
   Calendar; the Day view still lists its tail. Timed events of 24 hours or
   more and all-day spans still show on every day they cover.
-- **Link validation.** Decided 2026-11-23 (Gus): the Link step and Edit
+- **Link validation.** Decided 2026-11-23 (Gus): the Link field (then a
+  step, now on Additional options) and Edit
   details accept only a blank value or an http/https web address, checked by
   `Event::web_link`. A link typed without a scheme gets `https://`
   (`meet.google.com/abc` is stored as `https://meet.google.com/abc`). Hosts
