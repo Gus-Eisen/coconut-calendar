@@ -44,8 +44,9 @@ impl MonthPage {
         let page = self.pelican();
         if page.bumper.is_some() { return; }
         let create = Box::new(|ctx: &mut Context, theme: &Theme| {
-            let picker = NewEvent::picker(theme, Settings::open(ctx), None);
-            Flow::from_form(picker).build(ctx, theme)(ctx, theme)
+            let width = ctx.window.area().size.0;
+            let form = NewEvent::form(theme, Settings::open(ctx), None, width);
+            Flow::from_form(form).build(ctx, theme)(ctx, theme)
         }) as Box<dyn Callback>;
         let today = Box::new(|ctx: &mut Context, _: &Theme| ctx.emit(TodayRequested));
         page.bumper = Some(Bumper::home(

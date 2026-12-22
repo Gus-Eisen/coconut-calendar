@@ -196,8 +196,14 @@ impl DayScreen {
                 // A past day can't get a new event: the forms only make today or later.
                 let bumper = match day >= Timing::today() {
                     true => {
-                        let picker = NewEvent::picker(theme, settings.clone(), Some(day));
-                        Bumper::custom("Create Event", Action::flow(Flow::from_form(picker)))
+                        let settings = settings.clone();
+                        // Built on each tap, so every open gets a fresh form.
+                        let create = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                            let width = ctx.window.area().size.0;
+                            let form = NewEvent::form(theme, settings.clone(), Some(day), width);
+                            Flow::from_form(form).build(ctx, theme)(ctx, theme)
+                        });
+                        Bumper::custom("Create Event", create)
                     }
                     false => Bumper::None,
                 };

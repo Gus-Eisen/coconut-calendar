@@ -187,10 +187,10 @@ impl Event {
         }
     }
 
-    /// Reads any new-event form. They differ only in their timing steps and, for the repeating
-    /// forms, the two repeat steps after them; all end with Location, Info and Link. Timed
-    /// events use the device's time zone. The category is always `Personal`; Change category
-    /// edits it afterwards. With `day` (the Day view's Create Event), the form
+    /// Reads a new-event form. It reads any timing steps and, for repeating events, the two
+    /// repeat steps after them; the Regular form has no repeat. All end with Location, Info
+    /// and Link. Timed events use the device's time zone. The category is always `Personal`;
+    /// Change category edits it afterwards. With `day` (the Day view's Create Event), the form
     /// skipped Date / First Day and the event starts on `day`. `None` if the timing steps fail
     /// their checks (see `Timing::from_states`).
     pub fn from_states(states: &[State], day: Option<NaiveDate>) -> Option<Event> {

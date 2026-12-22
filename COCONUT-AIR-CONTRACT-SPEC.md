@@ -282,13 +282,14 @@ number of days (all-day), moved to its date. Times are resolved in the event's
 zone with `Timing`'s usual rules, so a 9:00 AM event stays at 9:00 AM across
 daylight saving. An occurrence whose times can't be worked out is skipped.
 
-**Creating a repeating event (step 3a, decided 2026-11-17).** The event-type
-picker has four options: Regular (first, so it's the default), All-Day,
-**Repeating** ("Happens again at set times") and **Repeating All-Day** ("Whole
-days that repeat, like a birthday") (UI: see 13). Each opens its own linear
-form:
+**Repeating events (step 3a, decided 2026-11-17).** Originally the event-type
+picker had four options (Regular, All-Day, **Repeating** and **Repeating
+All-Day**), each with its own creation form (UI: see 13). Since 2026-12-22
+there is no picker: a repeating event is made by saving a Regular event and
+using Change repeat (below), after Change time if it should be all-day. The
+repeat steps and rules below are unchanged; the old creation forms were:
 
-| Form | Steps |
+| Form (historical) | Steps |
 |------|-------|
 | Repeating | Event Title, Date, Start Time, End Time, Repeats, How Many Times?, Location, Info, Link |
 | Repeating All-Day | Event Title, First Day, Last Day, Repeats, How Many Times?, Location, Info, Link |
@@ -324,7 +325,7 @@ form:
   date is hard to pick on the spot. The form always stores `interval: 1` and
   `until: None`. `Recurrence::from_states(states, start)` reads the two steps
   as `[Enumerator, Number]`, and `Event::from_states` splits them off with
-  `[timing @ .., Enumerator, _]`.
+  `[timing @ .., Enumerator, _]` (the Regular form has no such steps).
 - Older events keep an `interval` above 1 or an `until` date: they still pass
   `is_valid`, still show it (for example "Every 2 weeks", "Ends: On 30 Jun
   2027"), and still stop on the until date. Saving Change repeat on such an
@@ -338,13 +339,14 @@ form:
   **Ends** ("Never", "On 30 Jun 2027", "After 10 times"). How often and which
   days are separate rows (`Recurrence::describe`). Long table values are
   shortened with "…" to fit (`DayScreen::fit_label`).
-- The success message is "Repeating event saved, from 23 Nov 2026 at 9:00 AM"
-  or "Repeating all-day event saved, from 24 Dec 2026", naming the first
-  occurrence.
+- The old creation success message was "Repeating event saved, from 23 Nov
+  2026 at 9:00 AM" or "Repeating all-day event saved, from 24 Dec 2026",
+  naming the first occurrence. Obsolete: Change repeat returns to the detail
+  page with no success page.
 
 **Changing how it repeats** (`set_recurrence`, UI: see 15) is a flow of
 Repeats (with an eighth option, **Doesn't repeat**, last) and How Many
-Times?, the same steps as the new-event form, then a "Change Repeat Review"
+Times? (the steps the old repeating creation forms had), then a "Change Repeat Review"
 with Current and New tables of the rows above. Continue sends `set_recurrence` unless the rule is unchanged (compared without
 exceptions, since the form's rule never has any), and returns to the detail
 page. As with changing the time, the current value can only appear on the
@@ -609,7 +611,7 @@ Helpers for the new-event forms:
 | `date` | `fn date(input: &str) -> Option<NaiveDate>` | Reads a `DD-MM` date as the first such date on or after today (`Timing::today()`): `date_from(input, today)`. Used for every first date (Date, First Day). `None` if the input isn't a valid date. |
 | `date_from` | `fn date_from(input: &str, earliest: NaiveDate) -> Option<NaiveDate>` | Reads a `DD-MM` date as the first such date on or after `earliest`: it tries `earliest`'s year, then the next year. `None` if neither gives a valid date on or after `earliest` (e.g. `29-02` when the next 29 February is more than a year away). |
 | `time` | `fn time(input: &str, after: Option<NaiveTime>, later_day: bool) -> Result<NaiveTime, &'static str>` | Reads a clock time after trim, case-insensitive. Accepts 12-hour forms such as `9:30 AM`, `9:30am`, `9:30 pm` and `9am` (missing minutes mean `:00`; hour 1–12; `12 AM` is 00:00, `12 PM` is 12:00) 24-hour `21:30` or `09:30` (hour 0–23, no meridiem), and 3 or 4 digits with no colon whose last two are the minutes, with or without a meridiem (`930` and `0930` are 09:30, `2130` is 21:30, `930pm` is 21:30, `1230am` is 00:30; hour 0–23 without a meridiem, 1–12 with one). A bare 1–2 digit number such as `9` is ambiguous and invalid. `Err("Type a time like 9:30 AM or 9:30 PM.")` if unreadable (e.g. `13:00 pm`, `9:75`, `960`, `2400`, `1330pm`); the form shows the error as-is. With `after` (End Time passes the start; Start Time passes `None`), a time with no meridiem, hour 1–12 and no leading zero (`130`, `1:30`, `1000`; not `0130` or `01:30`) is AM or PM, whichever comes first on the clock after `after`, wrapping past midnight; if either equals `after`, that one is used, so the equal-time error still shows. With `later_day` (Change time's End Date is after the start date), such a time is `Err("Add AM or PM, like 10:00 AM.")` instead. A typed AM/PM, an hour of 0 or 13–23, or a leading zero means exactly what was typed. |
-| `from_states` | `fn from_states(states: &[State], day: Option<NaiveDate>) -> Option<Event>` | Builds an `Event` from any new-event form's inputs, in the device's time zone. All four forms end with Location, Info and Link; those are stored with `optional`. With `Some(day)` (the Day view's Create Event), the form skipped Date / First Day and the event starts on `day`, via `Timing::from_start`. With `None` (the month's Create Event), it reads Date / First Day with `Timing::from_states`. Sets `deleted: false`. `None` if the timing reader returns `None` (a stale or invalid timing answer); it never panics on form input. It only ever reads form inputs, never AIR data. |
+| `from_states` | `fn from_states(states: &[State], day: Option<NaiveDate>) -> Option<Event>` | Builds an `Event` from a new-event form's inputs, in the device's time zone. The app opens only the Regular form; the reader still accepts the old all-day and repeating shapes. Every form ends with Location, Info and Link; those are stored with `optional`. With `Some(day)` (the Day view's Create Event), the form skipped Date / First Day and the event starts on `day`, via `Timing::from_start`. With `None` (the month's Create Event), it reads Date / First Day with `Timing::from_states`. Sets `deleted: false`. `None` if the timing reader returns `None` (a stale or invalid timing answer); it never panics on form input. It only ever reads form inputs, never AIR data. |
 | `optional` | `fn optional(input: &str) -> Option<String>` | Trims a text. Returns `None` if it's empty. The forms and `apply` both use it, so they share one rule. |
 
 Helpers for occurrences (`date` is always an occurrence's original date). They
@@ -664,34 +666,47 @@ can't be worked out, they panic.
 
 ### The new-event forms
 
-The month screen has one button, **Create Event** (UI: see 01). Today and
-later Day views have the same button at the bottom (today from
-`Timing::today()`). On an empty such day it sits under the centred
-"No events on this day." A past day has no button (UI: see 18).
+The month screen has two buttons, **Create Event** and **Today** (UI: see 01);
+only Create Event opens a form. Today and later Day views have only a Create
+Event button at the bottom (today from `Timing::today()`). On an empty such
+day it sits under the centred "No events on this day." A past day has no
+button (UI: see 18).
 
-Either button opens the same **event-type picker**: a one-step `Form::flow`
-with a radio list (`FormItem::enumerator`) of *Regular* ("Starts and ends at
-set times") and *All-Day* ("Lasts one or more whole days") (UI: see 02).
-Regular is first, so it's the default. The picker has no review or success
-page; its submit returns `FormComplete::Return`, which pops one flow and then
-pushes the chosen form. So Back from the picker, or from the form's first
-step, and Done after Create, return to where Create Event was tapped: the
-month, or the Day view, which then shows the new event. Repeating and
-Repeating All-Day were added in step 3a (see `Recurrence`).
-
-A chk form can't have optional or conditional steps, so each kind of event has
-its own form, one field per page (UI: see 03 and 04):
+Create Event, on the month or a Day view, opens the **Regular form** directly: a timed event with no
+repeat, which is what most events are. There's no event-type picker (removed
+2026-12-22, Gus; see the history below). `NewEvent::form(theme, settings, day,
+width)` builds it as a `Form::flow` and the button opens it, so Back from its
+first step (Event Title), and Done after Create, return to where Create Event
+was tapped: the month, or the Day view, which then shows the new event. The
+width is the window's, for the review's table. A chk form can't have optional
+or conditional steps, so it is one field per page (UI: see 03):
 
 | Form | Steps |
 |------|-------|
-| Regular (timed) | Event Title, Date, Start Time, End Time, Location, Info, Link |
-| All-day | Event Title, First Day, Last Day, Location, Info, Link |
+| Regular (timed, no repeat) | Event Title, Date, Start Time, End Time, Location, Info, Link |
 
-From a Day view, Date / First Day is skipped and the start is that day (the
-full `NaiveDate`, year included, never re-parsed from `DD-MM`, so a day in
-the 13th month keeps its year). Last Day, Start Time, End Time and the
-repeat steps stay. The counts are Regular 6, All-day 5, Repeating 8,
-Repeating all-day 7. From the month they stay 7, 6, 9 and 8.
+This is the only creation flow. From a Day view, Date is skipped and the start
+is that day (the full `NaiveDate`, year included, never re-parsed from
+`DD-MM`, so a day in the 13th month keeps its year). Start Time and End Time
+stay. Not counting the review and success pages, that's 7 steps from the month
+and 6 from a Day view.
+
+An all-day, repeating or repeating all-day event is made by saving the Regular
+event, then using **Change time** (Timed / All-day, UI: see 09, 10) and
+**Change repeat** (UI: see 15) on its detail page. All four combinations stay
+possible. The Last Day, End Date and 28-day rules below now apply through
+Change time.
+
+*History (obsolete as creation flows).* The month's Create Event used to open
+an **event-type picker**, a one-step `Form::flow` with a radio list
+(`FormItem::enumerator`) of Regular, All-Day, Repeating and Repeating All-Day,
+whose submit returned `FormComplete::Return`, popping the picker and pushing
+the chosen form (UI: see 02, 04, 13). The other three forms were All-day
+(Event Title, First Day, Last Day, Location, Info, Link: 6 steps from the
+month, 5 from a Day view), Repeating (Regular plus Repeats and How Many
+Times?: 9 and 8) and Repeating All-Day (All-day plus the same two: 8 and 7).
+The code is now `NewEvent::form` only. `Event::from_states` and the `Timing`
+and `Recurrence` readers stay generic and still read those shapes.
 
 - Dates are `DD-MM` (`Event::date`) on the number keypad. Start Time and
   End Time are text steps (`FormItem::text`, placeholder "9:30 AM"): chk's
@@ -740,10 +755,10 @@ Repeating all-day 7. From the month they stay 7, 6, 9 and 8.
   caught before saving.
 - The new-event forms have no Category step: every new event is `Personal`, and
   Change category on the event detail page is the only way to reclassify it.
-- The review shows Title, Category (the default, `Personal`), the timing (Start, End and Time zone, or
-  First day and Last day), and Location, Info and Link if they're filled in.
-  All-day events have no time-zone row, because their dates are the same
-  everywhere (UI: see 05). Long values are shortened with "…" to fit
+- The review shows Title, Category (the default, `Personal`), the timing (Start,
+  End and Time zone), and Location, Info and Link if they're filled in.
+  (All-day events, made with Change time, have no time-zone row, because their
+  dates are the same everywhere; UI: see 05.) Long values are shortened with "…" to fit
   (`DayScreen::fit_label`). The Link step's placeholder is "Link (optional)".
   A blank value is valid and stored as `None`. Otherwise it must be a web
   address (`Event::web_link`): one token, an http or https scheme (`https://`
@@ -754,8 +769,8 @@ Repeating all-day 7. From the month they stay 7, 6, 9 and 8.
   off. It has a **Paste**
   action ("Paste clipboard") that puts the clipboard text into the field.
   Edit details has no Paste.
-- The success message names the start date and time, or the first day (and
-  the last day if it's different). Done returns to where Create Event was
+- The success message names the start date and time ("Event saved for 23 Nov
+  2026 at 9:00 AM"). Done returns to where Create Event was
   tapped: the month, or the Day view (UI: see 06).
 
 `DayScreen::time_label(timing, day, zone) -> String` is the Day view's time in
@@ -1164,7 +1179,7 @@ split:
 |--------|-----------------|-----|
 | Edit details (UI: see 08) | Title, Location, Info, Link | One page (`Form::page` / `PageType::edit_and_display`) with a `FormItem::text_with_preset` for each field, filled with the current values. Save stays off until something changes and every field is valid. Link is checked with `Event::web_link`, the same as the Link step: an invalid link shows the same error and keeps Save off. A blank Link is stored as `None`, and a link without a scheme is saved with `https://`. Calls the setter for each changed field. On a repeating event, the existing Which Events? step covers the link like the other text fields. |
 | Change time (UI: see 09) | `timing` | A flow: Date, Start Time, End Date, End Time, then a review showing the current and new times. Step titles are plain ("Start Time", "End Time"): chk clips longer ones. Date is on or after today; End Date uses the same rule as Last Day (on or after the start, at most 28 days later). Start Time and End Time are text steps, same as the new-event forms, including End Time's AM/PM choice from the start when End Date is the start date. When End Date is later, an End Time with no AM/PM, an hour of 1–12 and no leading zero is an error, "Add AM or PM, like 10:00 AM." (start 9:30 PM, End Date the next day: `1000` is that error, `10am` is 10:00 AM, `1700` is 5:00 PM). Times are typed (12-hour, 24-hour, or without a colon, as in the new-event forms) and shown in 12-hour form in the event's own time zone (the `time_zone` in its `Timing`), and the review names it, e.g. "25 Nov 2026, 10:00 AM". An all-day event changed to timed uses the device's zone. Calls `set_timing`, unless the timing is unchanged. The review re-reads the answers with `Timing::from_states`; if a stale answer fails (step 4m), the review shows only "Go back and check the dates and times." and Continue sends nothing and stays on the review. For one occurrence (3b), Current is the occurrence's own time, there's no Until limit, and it calls `change_occurrence`. |
-| Change to all-day or timed (UI: see 10) | `timing` | A picker like the event-type picker (Timed / All-day, with the current timing in the first option's subtitle), then the matching timing flow. |
+| Change to all-day or timed (UI: see 10) | `timing` | A Timed / All-day picker (the current timing is in the first option's subtitle), then the matching timing flow. |
 | Change category or privacy (UI: see 11) | `category`, `private` | A one-step radio page: Personal / Work, or Not private / Private. The radio always starts on its first option, so the current value is shown as that option's subtitle. Calls `set_category` or `set_private`. |
 | Change repeat (UI: see 15) | `recurrence` | See `Recurrence`. |
 
@@ -1924,7 +1939,7 @@ Done:
 1. Data model: `Timing` (with `chrono-tz`), `Category`, the new fields and
    their getters, the event-type picker and the new-event forms (UI: see
    01–06). Also done: all-day events (1b), the event-type picker (1c), no end
-   date (1d).
+   date (1d). (The picker was removed 2026-12-22; history.)
 2. Editing methods and their messages, and the event detail and editing screens
    (UI: see 07–11).
 3. a. Repeating events: `Recurrence`, working out occurrences, the skipped-date
@@ -2076,7 +2091,8 @@ end of this section). The open questions in sections 2 and 4 still stand.
 - **Repeat Days when Frequency isn't Weekly.** Decided 2026-11-17: Frequency
   and Repeat Days are one Repeats step with seven options (see `Recurrence`).
 - **Repeating all-day events.** Decided 2026-11-17: a fourth picker option,
-  Repeating All-Day, with its own form.
+  Repeating All-Day, with its own form. (Obsolete since 2026-12-22: no picker;
+  use Change time and Change repeat after saving.)
 - **Repeat options.** Decided 2026-11-17: every N, the nth weekday of the
   month, and ending after N times are in 1.0. Still open: choosing 4th or
   last weekday when the start is on the 22nd–28th and also the month's last.
@@ -2110,8 +2126,9 @@ end of this section). The open questions in sections 2 and 4 still stand.
   subtitle stays "Repeats".
 - **Create Event from the Day view.** Decided 2026-11-20 (Gus): today and
   later Day views have a Create Event bumper (under "No events on this day."
-  when the day is empty). It opens the same picker as the month; Date / First
-  Day is skipped and the start is that day. Every month row is tappable and
+  when the day is empty). It opens the same Regular form as the month (the
+  picker it opened then is gone, 2026-12-22); Date is skipped and the start is
+  that day. Every month row is tappable and
   shows a chevron, including empty and past days, because chk shows a chevron
   on any row with a flow. A past Day view has no button.
 - **Ellipsis.** Decided 2026-11-20: month and Day list rows, and review and
