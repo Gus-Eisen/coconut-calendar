@@ -30,7 +30,8 @@ pub enum Category {
 }
 
 impl Category {
-    /// In the order the new-event form lists them; `Personal` first, as new events default to it.
+    /// In the order the Change category picker lists them; `Personal` first, as new events
+    /// default to it.
     pub fn options() -> [Category; 2] { [Category::Personal, Category::Work] }
 
     pub fn label(self) -> &'static str {
@@ -188,13 +189,14 @@ impl Event {
 
     /// Reads any new-event form. They differ only in their timing steps and, for the repeating
     /// forms, the two repeat steps after them; all end with Location, Info and Link. Timed
-    /// events use the device's time zone. With `day` (the Day view's Create Event), the form
+    /// events use the device's time zone. The category is always `Personal`; Change category
+    /// edits it afterwards. With `day` (the Day view's Create Event), the form
     /// skipped Date / First Day and the event starts on `day`. `None` if the timing steps fail
     /// their checks (see `Timing::from_states`).
     pub fn from_states(states: &[State], day: Option<NaiveDate>) -> Option<Event> {
         let [
-            State::Text(title), State::Enumerator(category), steps @ .., State::Text(location),
-            State::Text(info), State::Text(link),
+            State::Text(title), steps @ .., State::Text(location), State::Text(info),
+            State::Text(link),
         ] = states else {
             unreachable!()
         };
@@ -217,7 +219,7 @@ impl Event {
             link: Self::web_link(link).ok().flatten(),
             recurrence: (!repeat.is_empty()).then(|| Recurrence::from_states(repeat, start))
                 .flatten(),
-            category: Category::options()[*category],
+            category: Category::Personal,
             time_proposals: vec![],
             occurrence_responses: BTreeMap::new(),
             private: false,

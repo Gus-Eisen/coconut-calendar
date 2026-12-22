@@ -8,7 +8,7 @@ use ramp::prism::air::Instance;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Category, Event, EventRecord, Settings, Timing};
+use crate::{Event, EventRecord, Settings, Timing};
 
 use super::DayScreen;
 use super::schedule::{ChangeRepeat, ChangeTime, FormTimes};
@@ -147,10 +147,6 @@ impl NewEvent {
                     true => FormValidState::Invalid,
                     false => FormValidState::Valid,
                 },
-            ),
-            FormItem::enumerator(
-                "Category",
-                Category::options().map(|category| (category.label(), "")).to_vec(),
             ),
         ];
         let end = vec![

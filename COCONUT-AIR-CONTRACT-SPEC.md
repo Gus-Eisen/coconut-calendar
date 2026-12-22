@@ -41,7 +41,7 @@ Screen numbers such as "see 21b" refer to `design/v1/screens/21b-*.png`.
 | `attendees`        | `Vec<Attendee>`  | The event's role list: the Owner(s), people it was shared with through the Owner's People defaults, and people invited to it, each with a role and a response (see `Attendee`). Never empty: it has at least the creator. | `vec![Attendee { name: bob, role: Role::Owner, response: Response::Accepted, calendar: false }]` |
 | `link`             | `Option<String>` | One optional web link (http or https), for a video call or a doc. The forms check it with `Event::web_link` and store it trimmed, with `https://` added if it has no scheme. `None` if left blank. Values already in AIR aren't re-checked. | `Some("https://meet.example.com/abc-123")` |
 | `recurrence`       | `Option<Recurrence>` | How the event repeats, until when, and which occurrences were cancelled or changed. `None` if it happens once. | `Some(Recurrence { frequency: Frequency::Weekly { days: vec![Weekday::Mon] }, interval: 1, until: Some(2027-06-30), count: None, exceptions: {} })` |
-| `category`         | `Category`       | Whether it's a work or personal event. Shown as a text label (see `Category`). | `Category::Work` |
+| `category`         | `Category`       | Whether it's a work or personal event. Shown as a text label (see `Category`). New events are always `Personal`; Change category on the event detail page reclassifies them. | `Category::Work` |
 | `time_proposals`   | `Vec<TimeProposal>` | New times that users have proposed and that are still waiting for everyone to agree. Empty if there are none. | `vec![TimeProposal { proposer: charlie, timing: Timing::Timed { .. }, approvals: {bob} }]` |
 | `occurrence_responses` | `BTreeMap<NaiveDate, BTreeMap<Name, Response>>` | Answers to single occurrences of a repeating event, by original date, then attendee (step 6e). Someone with no answer for an occurrence has their whole-event `response`. Empty on a new event. | `{ 2026-12-02: { charlie: Response::Declined } }` |
 | `private`          | `bool`           | `true` if the event is private: hidden from people who only get it through the Owner's calendar (see section 3, Visibility). Starts `false`. | `false` |
@@ -290,8 +290,8 @@ form:
 
 | Form | Steps |
 |------|-------|
-| Repeating | Event Title, Category, Date, Start Time, End Time, Repeats, How Many Times?, Location, Info, Link |
-| Repeating All-Day | Event Title, Category, First Day, Last Day, Repeats, How Many Times?, Location, Info, Link |
+| Repeating | Event Title, Date, Start Time, End Time, Repeats, How Many Times?, Location, Info, Link |
+| Repeating All-Day | Event Title, First Day, Last Day, Repeats, How Many Times?, Location, Info, Link |
 
 - **Repeats** is one single-select radio list (UI: see 14, 14b), replacing the
   old Frequency and Repeat Days steps:
@@ -562,7 +562,7 @@ pub enum Category {
 }
 ```
 
-New events are `Personal` unless the user picks `Work`.
+New events default to `Personal`; they can be reclassified with Change category.
 
 ------
 
@@ -659,7 +659,7 @@ can't be worked out, they panic.
 
 | Method | Signature | What it does |
 | -------- | ----------- | -------------- |
-| `options` | `fn options() -> [Category; 2]` | The categories in the order the forms list them, `Personal` first. |
+| `options` | `fn options() -> [Category; 2]` | The categories in the order the Change category picker lists them, `Personal` first. |
 | `label` | `fn label(self) -> &'static str` | `"Work"` or `"Personal"`. |
 
 ### The new-event forms
@@ -684,14 +684,14 @@ its own form, one field per page (UI: see 03 and 04):
 
 | Form | Steps |
 |------|-------|
-| Regular (timed) | Event Title, Category, Date, Start Time, End Time, Location, Info, Link |
-| All-day | Event Title, Category, First Day, Last Day, Location, Info, Link |
+| Regular (timed) | Event Title, Date, Start Time, End Time, Location, Info, Link |
+| All-day | Event Title, First Day, Last Day, Location, Info, Link |
 
 From a Day view, Date / First Day is skipped and the start is that day (the
 full `NaiveDate`, year included, never re-parsed from `DD-MM`, so a day in
 the 13th month keeps its year). Last Day, Start Time, End Time and the
-repeat steps stay. The counts are Regular 7, All-day 6, Repeating 9,
-Repeating all-day 8. From the month they stay 8, 7, 10 and 9.
+repeat steps stay. The counts are Regular 6, All-day 5, Repeating 8,
+Repeating all-day 7. From the month they stay 7, 6, 9 and 8.
 
 - Dates are `DD-MM` (`Event::date`) on the number keypad. Start Time and
   End Time are text steps (`FormItem::text`, placeholder "9:30 AM"): chk's
@@ -738,7 +738,9 @@ Repeating all-day 8. From the month they stay 8, 7, 10 and 9.
 - Date and time inputs can't be pre-filled, so End Time is typed every time.
 - The review shows the full end date and time, so a wrong overnight guess is
   caught before saving.
-- The review shows Title, Category, the timing (Start, End and Time zone, or
+- The new-event forms have no Category step: every new event is `Personal`, and
+  Change category on the event detail page is the only way to reclassify it.
+- The review shows Title, Category (the default, `Personal`), the timing (Start, End and Time zone, or
   First day and Last day), and Location, Info and Link if they're filled in.
   All-day events have no time-zone row, because their dates are the same
   everywhere (UI: see 05). Long values are shortened with "…" to fit
