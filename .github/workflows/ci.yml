@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux check and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+          path: coconut-calendar
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake clang git curl ca-certificates patch xz-utils \
+            libasound2-dev libglib2.0-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev libwayland-dev libxkbcommon-dev
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Bootstrap pinned RAMP dependencies
+        working-directory: coconut-calendar
+        run: bash scripts/bootstrap-siblings.sh
+
+      - name: Cargo check
+        working-directory: coconut-calendar
+        run: cargo check --locked --all-targets
+
+      - name: Cargo test
+        working-directory: coconut-calendar
+        run: cargo test --locked --all-targets
+
+      - name: Verify lockfile is unchanged
+        working-directory: coconut-calendar
+        run: git diff --exit-code -- Cargo.lock
