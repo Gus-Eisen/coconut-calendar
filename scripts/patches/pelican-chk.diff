@@ -1,5 +1,5 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index 4b4b756..662b4b5 100644
+index 4b4b756..31b81eb 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -8,7 +8,7 @@ pub use prism::Context as NativeContext;
@@ -169,7 +169,7 @@ index 4b4b756..662b4b5 100644
                      Err(message) => {
                          let header = Header::stack(theme, action.label(), None);
                          let (loading_theme, loading_header) = (theme.clone(), header.clone());
-@@ -1826,6 +1838,147 @@ impl ActivityView {
+@@ -1826,6 +1838,138 @@ impl ActivityView {
          })
      }
  
@@ -230,56 +230,47 @@ index 4b4b756..662b4b5 100644
 +            _ => None,
 +        });
 +        let Some((display, row)) = found else {return;};
-+        self.reveal_row(ctx, size, display, row, None);
++        self.reveal_row(ctx, size, display, row);
 +    }
 +
-+    /// Scrolls row `row` of the first row list in content child `display` into view, loading
-+    /// the lazy rows around it first. With no `fraction` the row goes to the top, as near as
-+    /// the content allows. With one, the row goes that fraction of the way down the rest of
-+    /// the viewport (clamped to the top of the content), unless it is already fully in view.
-+    pub fn reveal_row(&mut self, ctx: &mut Context, size: (f32, f32), display: usize, row: usize, fraction: Option<f32>) {
++    /// Scrolls row `row` of the first row list in content child `display` to the top, as near
++    /// as the content allows, loading the lazy rows around it first.
++    pub fn reveal_row(&mut self, ctx: &mut Context, size: (f32, f32), display: usize, row: usize) {
 +        if size.1 <= 0.0 || display >= self.page.content.children.1.len() {return;}
 +        ActivityView::window(ctx, &mut self.page.content.children.1, display);
 +        let Some(list) = ActivityView::rows(self.page.content.children.1[display].as_mut()) else {return;};
 +        ActivityView::window(ctx, list, row);
-+        for attempt in 0..4 {
++        for _ in 0..4 {
 +            // Layout uses the sizes last requested, which predate the rows just loaded.
 +            Drawable::request_width(&mut self.page);
 +            Drawable::request_height(&mut self.page, size.0);
 +            let layout = Drawable::layout(&mut self.page, size);
 +            let scroll = self.page.content.children.scroll();
-+            let Some((top, height, viewport)) = self.row_top(&layout, display, row) else {return;};
-+            let target = match fraction {
-+                None => top,
-+                Some(_) if attempt == 0 && top >= scroll && top + height <= scroll + viewport => return,
-+                Some(fraction) => (top - (viewport - height).max(0.0) * fraction).max(0.0),
-+            };
-+            if (target - scroll).abs() < 0.5 {return;}
-+            self.page.content.children.set_scroll(target);
++            let Some(top) = self.row_top(&layout, display, row) else {return;};
++            if (top - scroll).abs() < 0.5 {return;}
++            self.page.content.children.set_scroll(top);
 +        }
 +    }
 +
-+    /// The top and height of `row` in content child `display`, in the content's scroll
-+    /// coordinates, and the height of the content's viewport.
-+    pub fn row_top(&self, layout: &LayoutTree, display: usize, row: usize) -> Option<(f32, f32, f32)> {
++    /// The top of `row` in content child `display`, in the content's scroll coordinates.
++    pub fn row_top(&self, layout: &LayoutTree, display: usize, row: usize) -> Option<f32> {
 +        let index = Component::children(&self.page).iter().position(|child| child.is::<Bin<Stack, Content>>())?;
 +        let (_, content) = layout.1.get(index)?.1.1.first()?;
 +        let (_, scroll) = content.1.first()?;
 +        let (body_offset, body) = scroll.1.first()?;
 +        let list = &self.page.content.children.1;
 +        let (offset, child) = body.1.get(list.child_index(display)?)?;
-+        let (y, height) = ActivityView::row_y(list[display].as_ref(), child, row)?;
-+        let top = self.page.content.children.scroll() + body_offset.1 + offset.1 + y;
-+        Some((top, height, scroll.0.1))
++        let y = ActivityView::row_y(list[display].as_ref(), child, row)?;
++        Some(self.page.content.children.scroll() + body_offset.1 + offset.1 + y)
 +    }
 +
-+    /// The top and height of `row` in the first row list inside `view`, laid out as `layout`.
-+    pub fn row_y(view: &dyn Drawable, layout: &LayoutTree, row: usize) -> Option<(f32, f32)> {
++    /// The top of `row` in the first row list inside `view`, laid out as `layout`.
++    pub fn row_y(view: &dyn Drawable, layout: &LayoutTree, row: usize) -> Option<f32> {
 +        if let Some(child) = view.downcast_ref::<Box<dyn Drawable>>() {
 +            return ActivityView::row_y(child.as_ref(), layout, row);
 +        }
 +        if let Some(list) = view.downcast_ref::<ContentChildren>() {
-+            return layout.1.get(list.child_index(row)?).map(|(offset, tree)| (offset.1, tree.0.1));
++            return layout.1.get(list.child_index(row)?).map(|(offset, _)| offset.1);
 +        }
 +        let children = view.downcast_ref::<DataItem>().map(Component::children)
 +            .or_else(|| view.downcast_ref::<ListItemSection>().map(Component::children))
@@ -287,7 +278,7 @@ index 4b4b756..662b4b5 100644
 +            .or_else(|| view.downcast_ref::<Bin<Column, Vec<Box<dyn Drawable>>>>().map(Component::children))
 +            .or_else(|| view.downcast_ref::<RadioSelector>().map(Component::children))?;
 +        children.into_iter().zip(&layout.1).find_map(|(child, (offset, layout))| {
-+            ActivityView::row_y(child, layout, row).map(|(y, height)| (offset.1 + y, height))
++            ActivityView::row_y(child, layout, row).map(|y| offset.1 + y)
 +        })
 +    }
 +
@@ -317,7 +308,7 @@ index 4b4b756..662b4b5 100644
      pub fn action_icon(action: &chk::Action) -> Icons {
          match action {
              chk::Action::Open {icon, ..} => ActivityView::icon(icon),
-@@ -2142,6 +2295,49 @@ impl ActivityView {
+@@ -2142,6 +2286,49 @@ impl ActivityView {
      }
  }
  
@@ -367,14 +358,14 @@ index 4b4b756..662b4b5 100644
  impl fmt::Debug for ActivityView {
      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
          f.debug_struct("ActivityView").field("page", &self.page).finish_non_exhaustive()
-@@ -2168,6 +2364,11 @@ impl Drawable for ActivityView {
+@@ -2168,6 +2355,11 @@ impl Drawable for ActivityView {
          instructions
      }
      fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
 +        if let Some(RevealItem(id)) = event.downcast_ref::<RevealItem>() {return self.reveal(ctx, layout.0, *id);}
 +        if let Some(RevealChoice(id, row)) = event.downcast_ref::<RevealChoice>() {
 +            let Some((position, _)) = self.fields.iter().find(|(_, field)| field == id) else {return;};
-+            return self.reveal_row(ctx, layout.0, *position, *row, Some(1.0 / 3.0));
++            return self.reveal_row(ctx, layout.0, *position, *row);
 +        }
          for event in self.dispatch(ctx, event) {self.page.event(ctx, layout, event);}
      }

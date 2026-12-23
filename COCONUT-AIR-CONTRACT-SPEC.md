@@ -661,7 +661,7 @@ compare with a rule a form built).
 | `from_states` | `fn from_states(states: &[State], time_zone: Tz) -> Option<Timing>` | Reads a typed Date or First Day with `Event::date`, then the rest with `from_start`. Used by Change time and the request form; the new-event form no longer uses it (`DateScope::read`). `None` if Date doesn't parse or `from_start` returns `None`. |
 | `from_start` | `fn from_start(day: NaiveDate, states: &[State], time_zone: Tz) -> Option<Timing>` | Reads the timing steps after Date or First Day, starting on `day` as-is (year included): Last Day (`AllDay`, `State::Number`, by `Event::date_from` from `day`); Start Time and End Time as two `State::Enumerator` indexes (the new-event form: decoded by `TimeList::time(start)` and `TimeList::time(end)`, then the overnight rule of `from_times`; equal times give `None`); Start Time and End Time as `State::Text` (the request form: the end read with `Event::time(end, Some(start))`, then the same overnight rule); or Start Time, End Date and End Time (Change time; times are `State::Text`, End Date is `State::Number` by `Event::date_from` from `day`; End Time is read with `later_day` = End Date after `day`, as its validator did). The Day view's Create Event already has the date, so its forms skip Date / First Day and call this. It re-runs every check the steps make, because a step isn't guaranteed to be re-checked when an earlier answer changes (pelican_ui does re-validate on navigation today, but that's undocumented): End Date / Last Day must resolve at most 28 days after `day`, both times must parse with the same `after` / `later_day` as their steps, the overnight rule's times must differ, and the result must pass `is_valid`. `None` if any check fails; never panics (step 4m). |
 | `TimeList::time` | `fn time(index: usize) -> NaiveTime` | Both creation time lists use the same chronological mapping: index 0 is midnight and the 95th index is 11:45 PM. Each index advances 15 minutes. Labels and decoding use the same mapping. |
-| `TimeList::step` | `fn step(self) -> Get` | A scrollable single-choice page using chronological quarter hours, with Start preselected at 9:00 AM and End preselected 30 minutes after Start (the default wraps at midnight). CHK's initial choice reveal positions the selected row. Choices are checked together at review and save (`Timing::from_start`). |
+| `TimeList::step` | `fn step(self) -> Get` | A scrollable single-choice page using chronological quarter hours, with Start preselected at 9:00 AM and End preselected 30 minutes after Start (the default wraps at midnight). CHK's initial choice reveal scrolls the selected row to the top of the list, as near as the content allows, so earlier times are reached by scrolling up. Choices are checked together at review and save (`Timing::from_start`). |
 | `DateScope::new` | `fn new(day: Option<NaiveDate>) -> DateScope` | Captures the new-event form's date scope when `NewEvent::form` builds it: `Day(day)` for a Day view, else `Window(Timing::today())`. It is `Copy`, and the form's review, success and submit closures all use this one value, so today is never read again while the form is open (midnight or a time-zone change can't shift the list under a chosen index). |
 | `DateScope::step` | `fn step(self) -> Option<FormItem>` | The Date list's `FormItem::enumerator` ("Date"), opening on index 0 (today): one row per day from the captured today through the last day of the month view's 13th month (`today.with_day(1)` plus 13 months, exclusive; about 396 rows, leap days and year changes by `NaiveDate` arithmetic). Row 0 is "Today" and row 1 "Tomorrow", each with the full date as the subtitle ("Tuesday, 22 December 2026"); the rest are titled "Wed 23 Dec 2026". `None` for `Day`. |
 | `DateScope::read` | `fn read(self, steps: &[State]) -> Option<(NaiveDate, &[State])>` | Splits the timing steps into the start date and the steps after it. `Day(day)` returns `day` and all of `steps`; `Window` resolves the leading `Enumerator(index)` as `today + index` days, `None` if that is past the window's last day. |
@@ -963,8 +963,8 @@ stay generic for Change time, Change repeat and the request form.
   End Time are not typed. Each is a scrollable single-select list
   (`FormItem::enumerator`, via `TimeList::step`) of 96 quarter-hour choices
   with 12-hour AM/PM labels ("9:00 AM", "12:15 AM", "12:00 PM"). Both lists
-  run from midnight to 11:45 PM; Start preselects 9:00 AM, with earlier times
-  above it. End is `TimeList::End(start)`, carrying the chosen Start's index:
+  run from midnight to 11:45 PM; Start preselects 9:00 AM, shown at the top of
+  the list, with earlier times above it, reached by scrolling up. End is `TimeList::End(start)`, carrying the chosen Start's index:
   it preselects 30 minutes after that Start, wrapping the default at midnight
   (Start 9:00 AM preselects 9:30 AM; Start 11:45 PM preselects 12:15 AM).
   Gus approved the chronological order and retained the duration on 2026-12-23. The form is two
@@ -1656,9 +1656,10 @@ Screens (step 6):
   end), so 11:45 PM is normally left out when End Date is the start's own date
   but kept when it is the next day. It starts on the current start time when offered,
   else the nearest offered time. When the initial choice isn't
-  the first row, pelican-chk scrolls it about a third of the way down the
-  list once, as the page first appears (not on Back or after a choice), unless
-  it is already in view; the list itself stays chronological. End
+  the first row, pelican-chk scrolls it to the top of the list (as near as
+  the end of the list allows) once, as the page first appears (not on Back or
+  after a choice); the list itself stays chronological, so the proposed
+  dates and times before it are reached by scrolling up. End
   Date and Last Day run from the start date through 28 days later (inclusive),
   uncapped by the window or Until, and start on the current length in days,
   at most 28. A timed End Date offers every date in that range; the Start Time
