@@ -38,7 +38,7 @@ integration to act on those permissions.
 
 ## Built around individual events
 
-Coconut is built in Rust on the RAMP stack. Each event is its own record, stored and synced
+Coconut is built in Rust on the [RAMP stack](https://github.com/orgs/ramp-stack/repositories). Each event is its own record, stored and synced
 through AIR, RAMP's storage and sync layer. Your calendar is a view of the events your device
 holds, including those shared with you. Rather than treating a calendar as one shared object,
 Coconut builds collaboration around individual events and the access you grant.
