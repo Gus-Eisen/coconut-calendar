@@ -39,7 +39,7 @@ build working. Report any blocker and include the revision and error.
 
 - Start from current `main` on a descriptive branch such as `fix/month-summary`. Check that the
   worktree is clean first. If using a fork, sync it with the upstream repository before branching.
-- Read the [Coconut specification](COCONUT-AIR-CONTRACT-SPEC.md) and the
+- Read the [Coconut specification](COCONUT-SPEC.md) and the
   [RAMP Style Guide](https://github.com/ramp-stack/ramp/blob/01c194a64b3c025e40888dca0dd96b6247528439/STYLE_GUIDE.md)
   (the matching `../ramp/STYLE_GUIDE.md` is available after bootstrap). Follow the style guide's
   formatting conventions; do not run rustfmt over unrelated code.
