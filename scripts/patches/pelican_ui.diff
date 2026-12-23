@@ -48,6 +48,23 @@ index 952b611..eb60ae4 100644
          let content = ButtonContent::new(content, padding, spacing);
          let background = Rectangle::new(background, height / 2.0, Some((1.0, outline)));
          let layout = Stack::new(
+diff --git a/src/components/list_item.rs b/src/components/list_item.rs
+index 90aba1f..2764b41 100644
+--- a/src/components/list_item.rs
++++ b/src/components/list_item.rs
+@@ -195,10 +195,10 @@ struct RightData(Column, Text, Option<Text>);
+ impl RightData {
+     pub fn new(theme: &Theme, info: TitleSubtitle) -> Self {
+         let title =
+-            Text::new(theme, &info.title, TextSize::H5, TextStyle::Heading, Align::Left, Some(1))
++            Text::new(theme, &info.title, TextSize::H5, TextStyle::Heading, Align::Right, Some(1))
+                 .fit();
+         let subtitle = info.subtitle.map(|text| {
+-            Text::new(theme, &text, TextSize::Xs, TextStyle::Secondary, Align::Left, Some(2)).fit()
++            Text::new(theme, &text, TextSize::Xs, TextStyle::Secondary, Align::Right, Some(2)).fit()
+         });
+         RightData(Column::end(4.0), title, subtitle)
+     }
 diff --git a/src/interface/general.rs b/src/interface/general.rs
 index 22b9960..1936098 100644
 --- a/src/interface/general.rs
