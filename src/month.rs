@@ -219,3 +219,30 @@ impl DayScreen {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn month_summary_counts_events_but_not_overnight_tails() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let timed = Timing::Timed {
+            start: day.and_hms_opt(9, 0, 0).unwrap(),
+            end: day.and_hms_opt(9, 30, 0).unwrap(),
+            time_zone: Tz::UTC,
+        };
+        let all_day = Timing::AllDay { first_day: day, last_day: day };
+        let tail = Timing::Timed {
+            start: day.pred_opt().unwrap().and_hms_opt(23, 0, 0).unwrap(),
+            end: day.and_hms_opt(1, 0, 0).unwrap(),
+            time_zone: Tz::UTC,
+        };
+        let summary = |events| MonthScreen::summary(events, day, Tz::UTC);
+        assert_eq!(summary(vec![]), None);
+        assert_eq!(summary(vec![(tail, "Night")]), None);
+        assert_eq!(summary(vec![(timed, "Test"), (tail, "Night")]), Some("9 AM Test".into()));
+        let events = vec![(timed, "Test"), (all_day, "Busy"), (tail, "Night")];
+        assert_eq!(summary(events), Some("2 events".into()));
+    }
+}
