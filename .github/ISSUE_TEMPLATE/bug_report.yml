@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible problem in Coconut Calendar.
+title: '[Bug] '
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. Please search existing issues first.
+
+        Issues are public. Remove personal calendar details, contacts, AIR names or QR codes,
+        keys, credentials, and other private information from screenshots and logs before uploading.
+  - type: input
+    id: app-version
+    attributes:
+      label: App version and build
+      description: Include the version and build number, and whether it is TestFlight, dev or a source build.
+      placeholder: 'Example: 0.1.5 (7), TestFlight'
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device and operating system
+      description: Include the device model, OS version, and whether it is a physical device or simulator.
+      placeholder: 'Example: iPhone 17e, iOS 27.0, physical device'
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include any relevant settings or preconditions, using disposable test data where possible.
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happens instead? Does it occur consistently or intermittently?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots, recordings or logs (optional)
+      description: Attach relevant, redacted evidence. Never include secrets or private calendar or contact data.
