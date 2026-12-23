@@ -71,7 +71,7 @@ impl MonthScreen {
 
     /// One month's list, from its first day `start`: a row per day, each opening that day.
     fn month_display(agenda: &Agenda, start: NaiveDate, now: DateTime<Utc>, zone: Tz) -> Display {
-        // `Timing::today()`, at the same instant as the summaries' "has it ended?".
+        // Today's badge uses the same captured instant throughout the month.
         let today = now.with_timezone(&zone).date_naive();
         let end = start + Months::new(1);
         let days = start.iter_days().take_while(|day| *day < end).map(|day| {
@@ -88,7 +88,7 @@ impl MonthScreen {
             let open = Action::run("Open", move |ctx: &Context| {
                 Ok(Outcome::Open(DayScreen::activity(ctx, day)))
             });
-            let summary = Self::summary(entries, day, now, zone);
+            let summary = Self::summary(entries, day, zone);
             let row = Self::row(&day.day().to_string(), &weekday, summary, Some(open));
             ListItem { id: Id::hash(&day), badge: day == today, ..row }
         }).collect();
@@ -96,31 +96,17 @@ impl MonthScreen {
     }
 
     /// The day's row summary in `zone` from its `entries` (each occurrence's timing and title):
-    /// its one event, even after it has ended. With several, the first timed event that hasn't
-    /// ended at `now`, else (today or later) the first all-day one, else "N events" once
-    /// they've all ended. `None` for a day with no events. The tail of an overnight event
-    /// (timed, under 24 hours, started on an earlier day) isn't shown or counted, so it only
-    /// appears on the day it starts.
-    fn summary(mut entries: Vec<(Timing, &str)>, day: NaiveDate, now: DateTime<Utc>, zone: Tz) -> Option<String> {
-        let today = now.with_timezone(&zone).date_naive();
+    /// its one event, even after it has ended. With two or more, "N events", whatever their
+    /// times or whether they are all-day. `None` for a day with no events. The tail of an
+    /// overnight event (timed, under 24 hours, started on an earlier day) isn't shown or
+    /// counted, so it only appears on the day it starts.
+    fn summary(mut entries: Vec<(Timing, &str)>, day: NaiveDate, zone: Tz) -> Option<String> {
         entries.retain(|(timing, _)| !timing.instants().is_some_and(|(start, end)| {
             end - start < TimeDelta::hours(24) && start.with_timezone(&zone).date_naive() < day
         }));
-        // All-day events first, then timed ones by start, so `find` takes the first.
-        entries.sort_by_key(|(timing, _)| timing.instants().map(|(start, _)| start));
-        let shown = match entries.as_slice() {
-            [] => return None,
-            [entry] => Some(entry),
-            entries => {
-                let unended = |(timing, _): &&(Timing, &str)| {
-                    timing.instants().is_some_and(|(_, end)| end > now)
-                };
-                let all_day = |(timing, _): &&(Timing, &str)| timing.instants().is_none();
-                entries.iter().find(unended)
-                    .or_else(|| entries.iter().find(all_day).filter(|_| day >= today))
-            }
+        let [(timing, title)] = entries.as_slice() else {
+            return (!entries.is_empty()).then(|| format!("{} events", entries.len()));
         };
-        let Some((timing, title)) = shown else { return Some(format!("{} events", entries.len())) };
         // The start; on a later day of an event that started earlier, when it ends instead.
         let time = match timing.in_zone(zone) {
             None => "All day".to_string(),

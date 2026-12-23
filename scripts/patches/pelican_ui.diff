@@ -1,0 +1,72 @@
+diff --git a/src/components/button.rs b/src/components/button.rs
+index 952b611..eb60ae4 100644
+--- a/src/components/button.rs
++++ b/src/components/button.rs
+@@ -123,8 +123,16 @@ impl IconButtonGroup {
+ pub struct PrimaryButton(Stack, pub interactions::Button);
+ impl PrimaryButton {
+     pub fn new(
++        theme: &Theme, label: &str, layout: Stack,
++        on_click: impl FnMut(&mut Context, &Theme) + Clone + 'static, is_disabled: bool,
++    ) -> Self {
++        PrimaryButton::with_padding(theme, label, layout, on_click, is_disabled, 24.0)
++    }
++
++    pub fn with_padding(
+         theme: &Theme, label: &str, layout: Stack,
+         mut on_click: impl FnMut(&mut Context, &Theme) + Clone + 'static, is_disabled: bool,
++        horizontal: f32,
+     ) -> Self {
+         let colors = theme::ButtonColorSet::new(theme.colors(), Variant::Primary);
+         let buttons = [colors.default, colors.hover, colors.pressed, colors.disabled];
+@@ -136,9 +144,9 @@ impl PrimaryButton {
+             .fit();
+             Bin(
+                 layout.clone(),
+-                Button::new(
++                Button::padded(
+                     vec![Box::new(text)], ButtonSize::Large, ButtonWidth::Fill, Offset::Center,
+-                    colors.background, colors.outline,
++                    colors.background, colors.outline, Padding(horizontal, 0.0, horizontal, 0.0),
+                 ),
+             )
+         });
+@@ -496,7 +504,15 @@ impl Button {
+     }
+ 
+     pub fn new(content: Vec<Box<dyn Drawable>>, size: ButtonSize, width: ButtonWidth, offset: Offset, background: Color, outline: Color) -> Self {
+-        let (spacing, height, padding) = size.get();
++        let padding = size.get().2;
++        Button::padded(content, size, width, offset, background, outline, padding)
++    }
++
++    fn padded(
++        content: Vec<Box<dyn Drawable>>, size: ButtonSize, width: ButtonWidth, offset: Offset,
++        background: Color, outline: Color, padding: Padding,
++    ) -> Self {
++        let (spacing, height, _) = size.get();
+         let content = ButtonContent::new(content, padding, spacing);
+         let background = Rectangle::new(background, height / 2.0, Some((1.0, outline)));
+         let layout = Stack::new(
+diff --git a/src/interface/general.rs b/src/interface/general.rs
+index 22b9960..1936098 100644
+--- a/src/interface/general.rs
++++ b/src/interface/general.rs
+@@ -405,7 +405,7 @@ impl Bumper {
+         let count = actions.len();
+         let content = actions.into_iter().enumerate()
+             .map(|(index, (label, action))| {
+-                Box::new(PrimaryButton::new(
++                Box::new(PrimaryButton::with_padding(
+                     theme,
+                     &label,
+                     Stack::new(
+@@ -418,7 +418,7 @@ impl Bumper {
+                             if index + 1 == count {24.0} else {8.0}, 16.0,
+                         ),
+                     ),
+-                    action, disabled,
++                    action, disabled, if count == 2 {16.0} else {24.0},
+                 )) as Box<dyn Drawable>
+             })
+             .collect();
