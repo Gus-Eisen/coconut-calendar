@@ -61,9 +61,14 @@ build working. Report any blocker and include the revision and error.
 
 ## Releases
 
-Releasing is a separate maintainer step, not part of an ordinary contribution. Maintainers verify
-CI and targeted device behavior, update version and build metadata (including `Cargo.lock` for a
-package version change), and prepare or verify the signed TestFlight build before sharing it with
-internal testers. The GitHub tag and release notes should identify the exact source used for that
-build. Never publish a crate or upload a signed build as part of a routine PR. Do not share signing
+Releasing is a separate maintainer step, not part of an ordinary contribution:
+
+1. Commit the intended version and build metadata, matching `Cargo.lock`, and dependency pins.
+   Verify CI and targeted device behavior, then create an annotated version tag on that commit.
+2. Build and sign from a clean checkout of the tag with the pinned dependencies. Verify the
+   intended TestFlight version and build before sharing it with internal testers.
+3. Publish a matching GitHub prerelease from the tag and TestFlight What to Test notes. Keep
+   the exact release archive and its matching dSYM privately for crash symbolication.
+
+Never publish a crate or upload a signed build as part of a routine PR. Do not share signing
 credentials, private keys or provisioning material.
