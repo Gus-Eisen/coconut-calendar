@@ -1,4 +1,4 @@
-# Coconut Calendar Air Contract Spec
+# Coconut Calendar Spec
 
 Mockups: design v1 (2026-11-16), in `design/v1/`. See `design/CHANGELOG.md`.
 Figma (live, may be newer): https://www.figma.com/design/ep0UXdTZLDWLQJgeVrg8Hb

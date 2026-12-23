@@ -22,5 +22,5 @@ and release process. Bug reports and feature requests are welcome through
 
 ## Design and implementation
 
-- [Coconut AIR contract and application specification](COCONUT-AIR-CONTRACT-SPEC.md)
+- [Coconut AIR contract and application specification](COCONUT-SPEC.md)
 - [Design mockups](design/v1/all-screens.png) and [design changelog](design/CHANGELOG.md)

@@ -32,7 +32,7 @@ jobs:
           curl --fail --silent --show-error --location --retry 2 \
             "https://github.com/RustSec/rustsec/releases/download/cargo-audit/v0.23.0/$asset.tgz" \
             -o audit.tgz
-          echo 'b77993532b253fcbf550996d7716465ec3d734d4e7f87bfb65a19add0fb59  audit.tgz' | sha256sum -c
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz' | sha256sum -c
           tar -xzf audit.tgz
           # Public Actions logs must not expose findings. No uploads, issues or automated fixes.
           status=0
