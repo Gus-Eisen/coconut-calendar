@@ -1,0 +1,55 @@
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: '23 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report upstream pin drift
+        run: bash scripts/check-sibling-pins.sh
+      - name: Audit committed Cargo.lock
+        if: ${{ !cancelled() && hashFiles('Cargo.lock') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lock="$GITHUB_WORKSPACE/Cargo.lock"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          # Official RustSec release, with an independently pinned asset digest.
+          asset=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          curl --fail --silent --show-error --location --retry 2 \
+            "https://github.com/RustSec/rustsec/releases/download/cargo-audit/v0.23.0/$asset.tgz" \
+            -o audit.tgz
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e7f87bfb65a19add0fb59  audit.tgz' | sha256sum -c
+          tar -xzf audit.tgz
+          # Public Actions logs must not expose findings. No uploads, issues or automated fixes.
+          status=0
+          "./$asset/cargo-audit" audit --file "$lock" --db "$tmp/advisory-db" \
+            --deny warnings --json > report.json 2> audit.log || status=$?
+          if ! jq -e '(.vulnerabilities.found | type == "boolean") and (.warnings | type == "object")' \
+              report.json >/dev/null 2>&1; then
+            echo '::error::Dependency audit could not complete; rerun or inspect locally.'
+            exit 1
+          fi
+          if jq -e '.vulnerabilities.found or ([.warnings[] | length] | add // 0 > 0)' \
+              report.json >/dev/null; then
+            echo '::warning::Dependency audit requires private maintainer review.'
+            echo 'Review Dependabot alerts or run cargo audit locally against this Cargo.lock.'
+          elif [ "$status" -ne 0 ]; then
+            echo '::error::Dependency audit could not complete; rerun or inspect locally.'
+            exit 1
+          else
+            echo 'No known registry dependency advisories or warnings reported.'
+          fi
