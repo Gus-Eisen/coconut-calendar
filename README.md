@@ -62,3 +62,7 @@ and release process. Bug reports and feature requests are welcome through
 
 - [Coconut application specification](COCONUT-SPEC.md)
 - [Design mockups](design/v1/all-screens.png) and [design changelog](design/CHANGELOG.md)
+
+## License
+
+Coconut is licensed under the [MIT License](LICENSE). Third-party dependencies retain their respective licenses.
