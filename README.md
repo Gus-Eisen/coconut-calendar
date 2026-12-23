@@ -8,8 +8,7 @@
 
 Not everyone you coordinate with needs to know everything on your calendar. Coconut makes it
 simple to create an event and decide what others can see and do. Let a colleague see when you
-are busy without revealing the event details. Give a trusted person permission to manage your
-calendar, or invite someone to just one event.
+are busy without revealing the event details. Give a trusted person (or bot) permission to manage your calendar, or invite someone to just one event.
 
 <p align="center">
   <img src="docs/screenshots/month-view.png" width="340" alt="Coconut Month view showing a week of flights, meetings, tennis practice, and a three-event day">
