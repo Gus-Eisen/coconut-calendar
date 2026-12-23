@@ -87,7 +87,7 @@ impl Timing {
                 Timing::AllDay { first_day: day, last_day: end_date(last_day)? }
             }
             [Value::Choice(start), Value::Choice(end)] => {
-                let (start, end) = (TimeList::Start.time(*start), TimeList::End(*start).time(*end));
+                let (start, end) = (TimeList::time(*start), TimeList::time(*end));
                 Timing::from_times(day, start, end, time_zone)?
             }
             [Value::String(start), Value::String(end)] => {
@@ -249,10 +249,9 @@ impl DateScope {
     }
 }
 
-/// The new-event form's Start Time or End Time list: every quarter hour of the day (96 choices),
-/// wrapping at midnight. Start opens on 9:00 AM. End carries the chosen Start's index and opens
-/// 30 minutes after that Start, so the default event is never nearly a day long. The list's
-/// labels and a chosen index both come from `time`.
+/// The new-event form's Start Time or End Time list: every quarter hour of the day in clock
+/// order. Start preselects 9:00 AM. End carries the chosen Start's index and preselects 30
+/// minutes later (wrapping the default at midnight), without reordering the times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeList {
     Start,
@@ -260,25 +259,21 @@ pub enum TimeList {
 }
 
 impl TimeList {
-    pub fn time(self, index: usize) -> NaiveTime {
-        let first = match self {
-            TimeList::Start => 9 * 60,
-            TimeList::End(start) => 9 * 60 + 30 + start * 15,
-        };
-        NaiveTime::MIN + TimeDelta::minutes(((first + index * 15) % (24 * 60)) as i64)
+    pub fn time(index: usize) -> NaiveTime {
+        NaiveTime::MIN + TimeDelta::minutes((index * 15) as i64)
     }
 
-    /// A single-choice page that opens on the first choice. A choice can't be checked alone, so
-    /// the choices are checked together when the form finishes (`Timing::from_start`). The
-    /// renderer doesn't show a choice step's label, so the first row names the step.
+    /// The chronological list and its preselection are independent. The form validates both
+    /// choices together in `Timing::from_start`.
     pub fn step(self) -> Get {
-        let (label, first) = match self {
-            TimeList::Start => ("Start Time", "Start time"),
-            TimeList::End(_) => ("End Time", "End time"),
+        let (label, subtitle, initial) = match self {
+            TimeList::Start => ("Start Time", "Start time", 9 * 4),
+            TimeList::End(start) => ("End Time", "End time", (start + 2) % 96),
         };
         let options = (0..96).map(|index| {
-            (Timing::format_time(self.time(index)), if index == 0 { first } else { "" }.into())
+            let subtitle = if index == 0 || index == initial { subtitle } else { "" };
+            (Timing::format_time(Self::time(index)), subtitle.into())
         }).collect();
-        Get::Choice { label: label.into(), options, initial: 0 }
+        Get::Choice { label: label.into(), options, initial }
     }
 }
