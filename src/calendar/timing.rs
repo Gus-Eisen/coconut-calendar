@@ -277,3 +277,37 @@ impl TimeList {
         Get::Choice { label: label.into(), options, initial }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_list_is_chronological_with_independent_defaults() {
+        let defaults = [(TimeList::Start, 36), (TimeList::End(36), 38), (TimeList::End(95), 1)];
+        for (list, expected) in defaults {
+            let Get::Choice { options, initial, .. } = list.step() else { unreachable!() };
+            assert_eq!(initial, expected);
+            assert_eq!(options.len(), 96);
+            for (index, (label, _)) in options.iter().enumerate() {
+                let (hour, minute) = (index as u32 / 4, (index as u32 % 4) * 15);
+                let time = NaiveTime::from_hms_opt(hour, minute, 0).unwrap();
+                assert_eq!(*label, time.format("%-I:%M %p").to_string());
+                assert_eq!(TimeList::time(index), time);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_times_cross_midnight_but_cannot_be_equal() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let value = Timing::from_start(day, &[Value::Choice(95), Value::Choice(1)], Tz::UTC);
+        let expected = Timing::Timed {
+            start: day.and_hms_opt(23, 45, 0).unwrap(),
+            end: day.succ_opt().unwrap().and_hms_opt(0, 15, 0).unwrap(),
+            time_zone: Tz::UTC,
+        };
+        assert_eq!(value, Some(expected));
+        assert_eq!(Timing::from_start(day, &[Value::Choice(95), Value::Choice(95)], Tz::UTC), None);
+    }
+}
