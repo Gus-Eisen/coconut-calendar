@@ -87,7 +87,7 @@ impl Timing {
                 Timing::AllDay { first_day: day, last_day: end_date(last_day)? }
             }
             [Value::Choice(start), Value::Choice(end)] => {
-                let (start, end) = (TimeList::Start.time(*start), TimeList::End.time(*end));
+                let (start, end) = (TimeList::Start.time(*start), TimeList::End(*start).time(*end));
                 Timing::from_times(day, start, end, time_zone)?
             }
             [Value::String(start), Value::String(end)] => {
@@ -249,19 +249,20 @@ impl DateScope {
 }
 
 /// The new-event form's Start Time or End Time list: every quarter hour of the day (96 choices),
-/// starting at 9:00 AM for Start and 9:30 AM for End, and wrapping at midnight. The list's labels
-/// and a chosen index both come from `time`.
+/// wrapping at midnight. Start opens on 9:00 AM. End carries the chosen Start's index and opens
+/// 30 minutes after that Start, so the default event is never nearly a day long. The list's
+/// labels and a chosen index both come from `time`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeList {
     Start,
-    End,
+    End(usize),
 }
 
 impl TimeList {
     pub fn time(self, index: usize) -> NaiveTime {
         let first = match self {
             TimeList::Start => 9 * 60,
-            TimeList::End => 9 * 60 + 30,
+            TimeList::End(start) => 9 * 60 + 30 + start * 15,
         };
         NaiveTime::MIN + TimeDelta::minutes(((first + index * 15) % (24 * 60)) as i64)
     }
@@ -272,7 +273,7 @@ impl TimeList {
     pub fn step(self) -> Get {
         let (label, first) = match self {
             TimeList::Start => ("Start Time", "Start time"),
-            TimeList::End => ("End Time", "End time"),
+            TimeList::End(_) => ("End Time", "End time"),
         };
         let options = (0..96).map(|index| {
             (Timing::format_time(self.time(index)), if index == 0 { first } else { "" }.into())

@@ -14,10 +14,14 @@ impl NewEvent {
     /// The Regular form: a timed event with no repeat, opened straight from Create Event, so
     /// Done goes back to the page it was opened from (the month, or a Day view). From a Day
     /// view, `day` is that day: the form skips Date and starts on it. From the month, Date is a
-    /// list from today, read once here and used by the review and save. Steps whose times
-    /// fail their checks stay on the last step with the reason. The review follows the steps,
-    /// so Back from it returns to the last step with every answer kept, and Continue on that
-    /// step makes a new review. It shows only the core answers and has an Additional options
+    /// list from today, read once here and used by the review and save. Title, Date and Start
+    /// Time are one collect; its Continue opens End Time as the next page, a list that opens
+    /// 30 minutes after the chosen Start (`TimeList::End`). End Time keeps the first answers,
+    /// checks the dates and times, and stays on its page with the reason if they fail. The
+    /// review follows End Time, so Back from it returns to End Time with its choice kept, and
+    /// Continue there makes a new review. Back from End Time to Start Time and Continue again
+    /// builds a new End Time that opens on the new default. The review shows only the core
+    /// answers and has an Additional options
     /// button for Location, Info and Link, whose saved values live in a draft made with the
     /// form, so they survive Back to the steps and a new review, and a new form starts without
     /// them. All-day and repeating events come from Change time and Change repeat after saving.
@@ -26,12 +30,18 @@ impl NewEvent {
         let draft = Rc::new(RefCell::new(EventDetails::default()));
         let title = Get::string("Event title", true, vec![], None);
         let gets = [Some(title), dates.step()].into_iter().flatten()
-            .chain([TimeList::Start.step(), TimeList::End.step()])
+            .chain([TimeList::Start.step()])
             .collect();
-        Activity::collect("New Event", gets, None, move |_ctx: &Context, values: &[Value]| {
-            let event = Event::from_values(values, dates, &EventDetails::default())
-                .ok_or_else(|| "Go back and check the dates and times.".to_string())?;
-            Ok(Outcome::Next(Self::review(&event, values.to_vec(), dates, draft.clone())))
+        Activity::collect("New Event", gets, None, move |_ctx: &Context, first: &[Value]| {
+            let (first, draft) = (first.to_vec(), draft.clone());
+            let end = TimeList::End(first.last().unwrap().choice()).step();
+            let finish = move |_ctx: &Context, last: &[Value]| {
+                let values = [first.as_slice(), last].concat();
+                let event = Event::from_values(&values, dates, &EventDetails::default())
+                    .ok_or_else(|| "Go back and check the dates and times.".to_string())?;
+                Ok(Outcome::Next(Self::review(&event, values, dates, draft.clone())))
+            };
+            Ok(Outcome::Next(Activity::collect("New Event", vec![end], None, finish)))
         })
     }
 
