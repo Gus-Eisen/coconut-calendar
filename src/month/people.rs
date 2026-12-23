@@ -1,7 +1,8 @@
 use chk::{Action, Activity, Context, Display, Get, Item, ListItem, Outcome, Tone, Value, Visual};
 use chk::air::{Id, Instance, Name};
-use chk::profile::{Profile, ProfileAction, ProfileVisibility, PublicProfile};
+use chk::profile::{Block, Profile, ProfileAction, ProfileVisibility, PublicProfile};
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::{Agenda, Busy, EventRecord, MeetingRequest, Role, Settings, SettingsMessage, Timing};
@@ -105,6 +106,24 @@ impl PeopleScreen {
                 (profile, nickname.unwrap_or(username))
             }
         }
+    }
+
+    /// Shares this user's public profile, with its real username, with `names`: people this user
+    /// just explicitly gave a role or an invite to, so they see the username instead of a
+    /// random local alias. It sends nothing for a private profile, this user, or anyone this
+    /// user blocked or hid, and makes this user's public profile only if someone is left. Their
+    /// nicknames and settings are untouched. Callers pass only who really got access.
+    pub fn share_profile(ctx: &Context, names: &[Name]) {
+        if ctx.accounts.visibility() != ProfileVisibility::Public { return; }
+        let air = ctx.air();
+        let settings = Settings::open(&air);
+        let names = names.iter().copied().filter(|name| {
+            *name != air.me() && !settings.pending().hidden_senders().contains(name)
+                && !Block::blocked(&air, air.me(), *name)
+        }).collect::<BTreeSet<_>>();
+        if names.is_empty() { return; }
+        let profile = PublicProfile::own(&air);
+        for name in names { profile.share(name); }
     }
 
     /// A person's row. Only someone with a profile here gets chk's avatar for them: drawing it
@@ -375,12 +394,15 @@ impl PeopleScreen {
                 let air = ctx.air();
                 let mut settings = Settings::open(&air);
                 let busy = (role == Role::Availability).then(|| Busy::current(&air));
+                let mut added = vec![];
                 for name in names.iter().copied().filter(|name| *name != air.me()) {
                     if !settings.pending().defaults().contains_key(&name) {
                         settings.send(SettingsMessage::SetDefault { name, role });
                         if let Some(busy) = &busy { busy.share(name); }
+                        added.push(name);
                     }
                 }
+                Self::share_profile(ctx, &added);
                 Ok(EventScreen::done("Person Added", &message))
             })))
         })

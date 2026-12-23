@@ -113,10 +113,19 @@ impl AttendeesScreen {
         let search = Get::select("Invite People", contacts, 1.., vec![new_contact]);
         Activity::collect("Invite People", vec![search], None, move |ctx: &Context, values: &[Value]| {
             let (air, names) = (ctx.air(), Profile::selected(ctx, values[0].select()));
-            Self::managed(&air, &record)?;
+            let series = Self::managed(&air, &record)?;
             let mut record = record.clone();
+            let mut invited = vec![];
             match occurrence {
-                Some(date) => { EventRecord::detach_occurrence(&air, &mut record, date, &names); }
+                Some(date) => {
+                    let single = EventRecord::detach_occurrence(&air, &mut record, date, &names);
+                    let single = single.and_then(|single| single.pending().event().cloned());
+                    if let Some(single) = single {
+                        invited = names.iter().copied()
+                            .filter(|name| series.role(*name).is_none() && single.role(*name).is_some())
+                            .collect();
+                    }
+                }
                 None => {
                     for name in names.iter().copied().filter(|name| *name != air.me()) {
                         let shareable = record.pending().event().is_some_and(|event| {
@@ -126,9 +135,11 @@ impl AttendeesScreen {
                         if !shareable { continue; }
                         record.share(name);
                         record.send(EventMessage::AddAttendee { name, role: Role::Viewer });
+                        invited.push(name);
                     }
                 }
             }
+            PeopleScreen::share_profile(ctx, &invited);
             let message = match names.len() {
                 1 => "1 person invited".to_string(),
                 count => format!("{count} people invited"),

@@ -802,6 +802,22 @@ Changed:
   `Profile::selectable_contacts`. New contact (paste, or scan with
   `Get::scan_qr`) checks `Profile::validate_contact`, then makes the profile
   with `Profile::open`.
+- **Public profile exchange.** `Profile::for_air` shows a random local alias for
+  anyone whose `PublicProfile` hasn't been shared with this user, so usernames
+  differed between devices. When this account's profile is public,
+  `PeopleScreen::share_profile` shares only this user's own `PublicProfile`
+  (`PublicProfile::own`, made only if someone is left to share with) with
+  people this user explicitly gave access: Add Person on its committed
+  Review, Invite people (including a detached occurrence, only invitees who
+  joined it), and a new event's actual attendees, including People defaults,
+  which repairs grants made before this. It skips this user, anyone in the
+  hide list (`Settings::hidden_senders`) and anyone this user blocked in chk
+  (`Block`). Nothing is shared on opening the app, reading, scanning a QR
+  code or New contact alone, or for a private profile. Nicknames and the
+  alias shown until a real profile arrives are unchanged, and no role,
+  permission or contract changes. Accepting a meeting request, changing a
+  role and declining do not share, since the requester is already an
+  Availability member who got it at Add Person.
 - **Removed.** `DayScreen::fit_label` is gone (chk has no window or theme);
   long values are cut by the renderer. `src/month/today.rs` (`MonthPage`) is
   gone.

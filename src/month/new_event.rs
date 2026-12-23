@@ -4,9 +4,9 @@ use chrono::NaiveDate;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{DateScope, Event, EventDetails, EventRecord, Settings, TimeList, Timing};
+use crate::{Attendee, DateScope, Event, EventDetails, EventRecord, Settings, TimeList, Timing};
 
-use super::EventScreen;
+use super::{EventScreen, PeopleScreen};
 use super::schedule::{ChangeRepeat, ChangeTime};
 
 pub struct NewEvent;
@@ -58,7 +58,11 @@ impl NewEvent {
             let Timing::Timed { time_zone, .. } = *event.timing() else { return Err(unsaved()) };
             let (start, _) = event.timing().in_zone(time_zone).ok_or_else(unsaved)?;
             let air = ctx.air();
-            EventRecord::create(&air, &Settings::open(&air), event);
+            let record = EventRecord::create(&air, &Settings::open(&air), event);
+            let attendees = record.pending().event()
+                .map(|event| event.attendees().iter().map(Attendee::name).collect::<Vec<_>>())
+                .unwrap_or_default();
+            PeopleScreen::share_profile(ctx, &attendees);
             let date = start.date().format("%-d %b %Y").to_string();
             let time = Timing::format_time(start.time());
             Ok(EventScreen::done("New Event", &format!("Event saved for {date} at {time}")))
