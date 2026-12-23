@@ -17,7 +17,7 @@ are busy without revealing the event details. Give a trusted person (or bot) per
 
 ## Your AI agent is a first-class citizen
 
-An AIR-enabled AI agent can have its own identity and be granted calendar permissions just like
+An [AIR](https://github.com/ramp-stack/air)-enabled AI agent can have its own identity and be granted calendar permissions just like
 a human. Let it see when you are available, view your events, or manage your schedule on your behalf.
 You decide how much authority it has, without handing over your account or granting unrestricted
 access to your calendar.
