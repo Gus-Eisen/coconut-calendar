@@ -243,7 +243,8 @@ impl DateScope {
     }
 
     /// The day after the window's last day: the month view's 13th month ends the window.
-    fn end(first: NaiveDate) -> NaiveDate {
+    /// Propose Time's Date list uses it too.
+    pub fn end(first: NaiveDate) -> NaiveDate {
         first.with_day(1).unwrap() + Months::new(13)
     }
 }

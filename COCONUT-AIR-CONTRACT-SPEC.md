@@ -725,14 +725,16 @@ Changed:
   `Page::watching`. The 4-watch limit is gone.
 - **Steps.** A multi-step form is one `Activity::collect`: one page per
   step under the form's title. A list step's label isn't drawn, so the
-  Start Time and End Time lists name themselves in their first row. A
+  Start Time and End Time lists name themselves in their first row and in
+  their initial row. A
   step that fails its check, or steps that fail together (equal start and
   end, the current time on Propose new time, a time the owner is busy for a
   meeting request), keep you on the last step with the reason, instead of
   showing it on the review.
 - **Typed dates and counts.** chk has no number keypad. Date, End Date,
-  First Day and Last Day are typed `DD-MM` text steps ("Date (DD-MM)").
-  How Many Times? is an optional text step ("Number of times (blank for no
+  First Day and Last Day are typed `DD-MM` text steps ("Date (DD-MM)") in
+  Change Time and the meeting request; Propose Time uses choice lists
+  instead. How Many Times? is an optional text step ("Number of times (blank for no
   end)") taking 0 to 999. 0 or blank means no end.
 - **Reviews.** A review is a View with **Continue**, opened by the steps'
   finish as `Outcome::Next`, the next page of the same form. Back from a
@@ -1609,14 +1611,44 @@ Screens (step 6):
   occurrence. Propose new time (Viewers included) is built.
 - **Propose new time** (UI: see 28, step 6e): for a repeating event, a choice of this
   occurrence or the whole event first (Which Events?, which never offers This
-  and following events here), then Date, Start Time, End Date, End
+  and following events here), then Start Date, End Date, Start Time, End
   Time, a review of the current and proposed times, and Success. There's no
   message field. It keeps the event's kind, with no Timed / All-day choice: a
-  timed event gets Date, Start Time, End Date and End Time in the event's
-  zone, and an all-day event gets First Day and Last Day. The review is
+  timed event gets Start Date, End Date, Start Time and End Time in the event's
+  zone, and an all-day event gets First Day and Last Day. Unlike Change time
+  and the meeting request, every step is a choice list, never typed text, and
+  each later page is built from the earlier answers (Start Date, then End
+  Date, then Start Time, then End Time; First Day, then Last Day). Dates are
+  full calendar dates (with the year). Start Date and First Day run from today,
+  read once when the form opens, through the month view's 13 months, and for
+  the whole series no later than the repeat's Until (inclusive); with no such
+  date a page explains that the repeat has ended. Every list is
+  chronological and is never reordered: the page's initial choice (chk
+  `Get::Choice::initial`) is picked by index instead. Start Date and First Day start
+  on the current start date when it is offered, otherwise the first (today).
+  Start Time comes after End Date: it lists the 96 quarter hours from 12:00 AM
+  to 11:45 PM (plus the current exact start time, in its sorted place, if it
+  isn't a quarter hour), leaving out starts with no valid end time on the chosen
+  End Date (`Timing::is_valid`; the current exact end time counts as a possible
+  end), so 11:45 PM is normally left out when End Date is the start's own date
+  but kept when it is the next day. It starts on the current start time when offered,
+  else the nearest offered time. When the initial choice isn't
+  the first row, pelican-chk scrolls it about a third of the way down the
+  list once, as the page first appears (not on Back or after a choice), unless
+  it is already in view; the list itself stays chronological. End
+  Date and Last Day run from the start date through 28 days later (inclusive),
+  uncapped by the window or Until, and start on the current length in days,
+  at most 28. A timed End Date offers every date in that range; the Start Time
+  list is filtered by it afterwards. End Time lists the quarter hours (plus the current exact end time) that make
+  a valid timing (`Timing::is_valid`, with the event zone's daylight saving)
+  with the chosen start, in time order: on the start's date only times after the
+  start, on a later date all of them. It starts on the current end time when
+  valid, else 30 minutes after the start (or the nearest valid time after it).
+  No date moves automatically, and there's no overnight rule. Each answer is decoded from that page's own list, and the finished
+  timing is checked again (`Timing::is_valid`), with the current time
+  rejected, before the review. The review is
   "Propose Time Review" (Current and Proposed), and Success is "Time
-  Proposed": "New time proposed", or "Time not proposed." if the time is
-  unchanged. It shows for Owners, Editors and Viewers, but since the cleanup
+  Proposed": "New time proposed". It shows for Owners, Editors and Viewers, but since the cleanup
   pass it's hidden on a solo event: one with no attendee other than this user
   who is an Owner or an invited attendee (`calendar: false`). People who get
   the event only through the Owner's calendar don't count, so an Owner's

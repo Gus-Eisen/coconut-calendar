@@ -1,12 +1,13 @@
 use chk::{Activity, Context, Display, Get, Outcome, Value};
 use chk::air::Instance;
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use chrono_tz::Tz;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Event, EventMessage, EventRecord, Override, Recurrence, Repeat, Timing};
+use crate::{DateScope, Event, EventMessage, EventRecord, Override, Recurrence, Repeat};
+use crate::Timing;
 
 use super::EventScreen;
 use super::detail::Scope;
@@ -44,12 +45,12 @@ impl ChangeTime {
         })
     }
 
-    /// Propose new time, for anyone who may propose (`Action::ProposeTime`): the same steps as
-    /// Change time for the event's kind, with no Timed / All-day picker, then a Current /
-    /// Proposed review and a confirmation. Timed steps use the event's own zone. For the whole
-    /// series the start can't move past the repeat's Until. Steps that fail their checks, or
-    /// the current time, stay on the last step with the reason. Continue sends `ProposeTime`;
-    /// the event changes only once everyone with a say agrees.
+    /// Propose new time, for anyone who may propose (`Action::ProposeTime`): choice lists for
+    /// the event's kind, with no Timed / All-day picker (`ProposalForm`), then a Current /
+    /// Proposed review and a confirmation. Timed choices use the event's own zone. For the
+    /// whole series the start can't move past the repeat's Until. A choice that fails its
+    /// checks, or the current time, stays on the last step with the reason. Continue sends
+    /// `ProposeTime`; the event changes only once everyone with a say agrees.
     pub fn proposal(record: Instance<EventRecord>, series: &Event, scope: Scope) -> Activity {
         let (current, latest, occurrence) = match scope {
             // Propose new time never offers This and following events.
@@ -60,24 +61,11 @@ impl ChangeTime {
                 (series.occurrence(date).unwrap_or(*series.timing()), None, Some(date))
             }
         };
-        let times = Rc::new(RefCell::new(FormTimes { latest, ..FormTimes::default() }));
-        let (timed, zone) = match current {
-            Timing::Timed { time_zone, .. } => (true, time_zone),
-            Timing::AllDay { .. } => (false, Timing::device_zone()),
+        let zone = match current {
+            Timing::Timed { time_zone, .. } => time_zone,
+            Timing::AllDay { .. } => Timing::device_zone(),
         };
-        let steps = Self::steps(timed, times, zone);
-        Activity::collect("Propose Time", steps, None, move |_ctx: &Context, values: &[Value]| {
-            let timing = Timing::from_values(values, zone)
-                .ok_or_else(|| "Go back and check the dates and times.".to_string())?;
-            if timing == current { return Err("That's the current time. Pick a new one.".into()); }
-            let tables = vec![Self::table("Current", &current), Self::table("Proposed", &timing)];
-            let record = record.clone();
-            let propose = move |_ctx: &Context| {
-                record.clone().send(EventMessage::ProposeTime { occurrence, timing });
-                Ok(EventScreen::done("Time Proposed", "New time proposed"))
-            };
-            Ok(Outcome::Next(EventScreen::review("Propose Time Review", tables, propose)))
-        })
+        ProposalForm { record, occurrence, current, zone }.activity(latest)
     }
 
     /// Steps that fail their checks stay on the last step with the reason. Continue sends
@@ -232,8 +220,7 @@ impl ChangeRepeat {
 }
 
 /// The form's answers so far. chk only shows each validator its own step, so later steps read
-/// the earlier answers from here. Change time, Propose new time and the meeting request share
-/// these steps.
+/// the earlier answers from here. Change time and the meeting request share these steps.
 #[derive(Default)]
 pub struct FormTimes {
     date: Option<NaiveDate>,
@@ -344,4 +331,190 @@ struct Edit {
     series: Event,
     scope: Scope,
     current: Timing,
+}
+
+/// Propose new time's choice lists for `current`'s kind in `zone`. Each page's list is captured
+/// when it is built and decodes its own answer, and the next page is built from the answers so
+/// far: Start Date, End Date, Start Time, then End Time (timed), or First Day, then Last Day
+/// (all-day). Every list stays chronological and is built once per page, so Back never reuses a
+/// stale index. Each page's initial choice is the current time where it is allowed, revealed
+/// by the renderer on first display. Times are the 96 quarter hours from midnight to 11:45 PM
+/// plus the current exact time when it isn't one, sorted.
+#[derive(Clone)]
+struct ProposalForm {
+    record: Instance<EventRecord>,
+    occurrence: Option<NaiveDate>,
+    current: Timing,
+    zone: Tz,
+}
+
+impl ProposalForm {
+    /// First Day, or Start Date: today (read once) through the month view's 13 months,
+    /// and no later than `latest`, the repeat's Until. With no date to offer, a page says so.
+    fn activity(&self, latest: Option<NaiveDate>) -> Activity {
+        let today = Timing::today();
+        let window = DateScope::end(today);
+        let dates: Vec<NaiveDate> = today.iter_days()
+            .take_while(|date| *date < window && !latest.is_some_and(|latest| *date > latest))
+            .collect();
+        if dates.is_empty() {
+            let text = Display::text("The repeat has ended, so there's no date to propose.");
+            return Activity::view(None, None, None, None, move |_ctx: &Context| {
+                ("Propose Time".to_string(), vec![text.clone()])
+            });
+        }
+        let first = Self::initial(&dates, &self.current.start_date());
+        let timed = matches!(self.current, Timing::Timed { .. });
+        let label = if timed { "Start Date" } else { "First Day" };
+        let gets = vec![Self::date_step(label, &dates, first)];
+        let form = self.clone();
+        Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+            let day = Self::pick(&dates, &values[0])?;
+            Ok(Outcome::Next(if timed { form.end_date(day) } else { form.last_day(day) }))
+        })
+    }
+
+    /// Last Day of an all-day proposal: `first` through 28 days later, opening on the current
+    /// length in days. Not capped by the start window or the repeat's Until.
+    fn last_day(&self, first: NaiveDate) -> Activity {
+        let (dates, initial) = self.last_dates(first);
+        let (form, gets) = (self.clone(), vec![Self::date_step("Last Day", &dates, initial)]);
+        Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+            let last_day = Self::pick(&dates, &values[0])?;
+            form.finish(Timing::AllDay { first_day: first, last_day })
+        })
+    }
+
+    /// End Date of a timed proposal: the start day through 28 days later.
+    fn end_date(&self, start_day: NaiveDate) -> Activity {
+        let (dates, initial) = self.last_dates(start_day);
+        let (form, gets) = (self.clone(), vec![Self::date_step("End Date", &dates, initial)]);
+        Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+            let end_day = Self::pick(&dates, &values[0])?;
+            Ok(Outcome::Next(form.start_time(start_day, end_day)?))
+        })
+    }
+
+    /// Start Time on `start_day`: the times with at least one valid end on `end_day`, in order.
+    /// It starts on the current start time if that's offered, else the nearest offered time.
+    fn start_time(&self, start_day: NaiveDate, end_day: NaiveDate) -> Result<Activity, String> {
+        let Timing::Timed { start: original, .. } = self.current else { unreachable!() };
+        let ends = Self::times(self.current_end());
+        let mut starts = Self::times(Some(original.time()));
+        starts.retain(|time| {
+            ends.iter().any(|end| {
+                let (start, end) = (start_day.and_time(*time), end_day.and_time(*end));
+                Timing::Timed { start, end, time_zone: self.zone }.is_valid()
+            })
+        });
+        let nearest = starts.iter().min_by_key(|time| (**time - original.time()).num_seconds().abs());
+        let default = nearest.ok_or("No valid start time on these dates. Choose other dates.")?;
+        let initial = Self::initial(&starts, default);
+        let (form, gets) = (self.clone(), vec![Self::time_step("Start Time", &starts, initial)]);
+        Ok(Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+            let time = Self::pick(&starts, &values[0])?;
+            Ok(Outcome::Next(form.end_time(start_day.and_time(time), end_day)?))
+        }))
+    }
+
+    /// End Time on `end_day`: only times that make a valid timing with `start`, in order. It
+    /// starts on the current end time if that's offered, else 30 minutes after the start, or the
+    /// nearest time to that.
+    fn end_time(&self, start: NaiveDateTime, end_day: NaiveDate) -> Result<Activity, String> {
+        let times = self.end_times(start, end_day);
+        let soon = start.time() + TimeDelta::minutes(30);
+        let default = self.current_end().filter(|end| times.contains(end)).or_else(|| {
+            times.iter().copied().min_by_key(|time| (*time - soon).num_seconds().rem_euclid(86_400))
+        });
+        let default = default.ok_or("No valid end time on this date. Choose another date.")?;
+        let (form, zone) = (self.clone(), self.zone);
+        let gets = vec![Self::time_step("End Time", &times, Self::initial(&times, &default))];
+        Ok(Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+            let end = end_day.and_time(Self::pick(&times, &values[0])?);
+            form.finish(Timing::Timed { start, end, time_zone: zone })
+        }))
+    }
+
+    /// The Current / Proposed review of a timing built from the answers, checked again here.
+    fn finish(&self, timing: Timing) -> Result<Outcome, String> {
+        if !timing.is_valid() { return Err("Go back and check the dates and times.".into()); }
+        if timing == self.current { return Err("That's the current time. Pick a new one.".into()); }
+        let tables = vec![
+            ChangeTime::table("Current", &self.current), ChangeTime::table("Proposed", &timing),
+        ];
+        let (record, occurrence) = (self.record.clone(), self.occurrence);
+        let propose = move |_ctx: &Context| {
+            record.clone().send(EventMessage::ProposeTime { occurrence, timing });
+            Ok(EventScreen::done("Time Proposed", "New time proposed"))
+        };
+        Ok(Outcome::Next(EventScreen::review("Propose Time Review", tables, propose)))
+    }
+
+    /// The days from `first` through 28 days later. Unlike a start, an end isn't capped by
+    /// the window or the repeat's Until. The current length in days (at most 28) is selected.
+    fn last_dates(&self, first: NaiveDate) -> (Vec<NaiveDate>, usize) {
+        let dates: Vec<NaiveDate> = (0..=28)
+            .filter_map(|days| first.checked_add_days(Days::new(days))).collect();
+        let current = first.checked_add_days(Days::new(self.current.days().min(28)));
+        let initial = current.map_or(0, |current| Self::initial(&dates, &current));
+        (dates, initial)
+    }
+
+    /// The end times on `date` that make a valid timing (`Timing::is_valid`, so the zone's
+    /// daylight saving applies) with `start`. The current exact end time is one of them if it
+    /// isn't a quarter hour.
+    fn end_times(&self, start: NaiveDateTime, date: NaiveDate) -> Vec<NaiveTime> {
+        let exact = self.current_end();
+        let mut times = Self::times(exact);
+        times.retain(|time| {
+            Timing::Timed { start, end: date.and_time(*time), time_zone: self.zone }.is_valid()
+        });
+        times
+    }
+
+    fn current_end(&self) -> Option<NaiveTime> {
+        match self.current {
+            Timing::Timed { end, .. } => Some(end.time()),
+            Timing::AllDay { .. } => None,
+        }
+    }
+
+    /// Every quarter hour from midnight to 11:45 PM, plus `exact` in its place if it isn't one.
+    fn times(exact: Option<NaiveTime>) -> Vec<NaiveTime> {
+        let mut times: Vec<NaiveTime> = (0..96)
+            .map(|index| NaiveTime::MIN + TimeDelta::minutes(index * 15)).collect();
+        let extra = exact.filter(|exact| !times.contains(exact));
+        times.extend(extra);
+        times.sort();
+        times
+    }
+
+    /// The index of `default` in `items`, or the first if it isn't there.
+    fn initial<T: PartialEq>(items: &[T], default: &T) -> usize {
+        items.iter().position(|item| item == default).unwrap_or(0)
+    }
+
+    /// The chosen item, if the choice is in the captured list.
+    fn pick<T: Copy>(items: &[T], value: &Value) -> Result<T, String> {
+        let stale = || "Go back and check the dates and times.".to_string();
+        let Value::Choice(index) = value else { return Err(stale()) };
+        items.get(*index).copied().ok_or_else(stale)
+    }
+
+    /// A single-choice page of full dates. The renderer doesn't show a choice step's label, so
+    /// the first row and the initial row (which the page scrolls to) name the step.
+    fn date_step(label: &str, dates: &[NaiveDate], initial: usize) -> Get {
+        Self::step(label, dates.iter().map(|date| date.format("%a %-d %b %Y").to_string()), initial)
+    }
+
+    fn time_step(label: &str, times: &[NaiveTime], initial: usize) -> Get {
+        Self::step(label, times.iter().map(|time| Timing::format_time(*time)), initial)
+    }
+
+    fn step(label: &str, texts: impl Iterator<Item = String>, initial: usize) -> Get {
+        let options = texts.enumerate()
+            .map(|(index, text)| (text, if index == 0 || index == initial { label } else { "" }.into()))
+            .collect();
+        Get::Choice { label: label.into(), options, initial }
+    }
 }
