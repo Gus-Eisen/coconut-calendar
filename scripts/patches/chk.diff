@@ -1,6 +1,24 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 8d65a9d..f85e1f8 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -412,7 +412,7 @@
+@@ -192,6 +192,7 @@ pub enum Get {
+     Choice {
+         label: String,
+         options: Vec<(String, String)>,
++        initial: usize,
+     },
+     Select {
+         label: String,
+@@ -222,6 +223,7 @@ impl Get {
+         Get::Choice {
+             label: label.into(),
+             options: options.into_iter().map(|(label, description)| (label.into(), description.into())).collect(),
++            initial: 0,
+         }
+     }
+ 
+@@ -412,7 +414,7 @@ pub enum Activity {
          utility: Option<(String, Action, bool)>,
          instances: Option<Vec<InstanceSource>>,
          items: ItemsFn,
@@ -9,7 +27,7 @@
      },
      ViewAndInput {
          title: String,
-@@ -463,6 +463,20 @@
+@@ -463,6 +465,20 @@ impl Activity {
          instances: Option<Vec<Box<dyn DynInstances>>>,
          items: impl Fn(&Context) -> Vec<Item> + 'static,
          save: impl Fn(&Context, &[Value]) -> Result<(), String> + 'static,
@@ -30,7 +48,7 @@
      ) -> Activity {
          Activity::ViewAndEdit {
              title: title.into(),
-@@ -528,10 +542,7 @@
+@@ -528,10 +544,7 @@ impl Activity {
          if !self.can_submit(ctx, values)? {return Ok(Outcome::None);}
          match self {
              Activity::Collect {finish, ..} => finish(ctx, values),
@@ -42,7 +60,7 @@
              Activity::ViewAndInput {submit, ..} => {
                  submit(ctx, &values[0])?;
                  Ok(Outcome::None)
-@@ -583,6 +594,11 @@
+@@ -583,6 +596,11 @@ pub struct ListItem {
  pub enum Outcome {
      None,
      Open(Activity),

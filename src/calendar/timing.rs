@@ -226,7 +226,7 @@ impl DateScope {
                 1 => ("Tomorrow".to_string(), full(date)),
                 _ => (date.format("%a %-d %b %Y").to_string(), String::new()),
             }).collect();
-        Some(Get::Choice { label: "Date".into(), options })
+        Some(Get::Choice { label: "Date".into(), options, initial: 0 })
     }
 
     /// Splits a form's timing steps into the start date and the steps after it: a Day view has
@@ -278,6 +278,6 @@ impl TimeList {
         let options = (0..96).map(|index| {
             (Timing::format_time(self.time(index)), if index == 0 { first } else { "" }.into())
         }).collect();
-        Get::Choice { label: label.into(), options }
+        Get::Choice { label: label.into(), options, initial: 0 }
     }
 }
