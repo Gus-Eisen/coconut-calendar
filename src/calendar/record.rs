@@ -606,7 +606,17 @@ impl Agenda {
     /// retired, unless they're a hidden sender. Each such owner is a layer with the
     /// Availability role, whatever their events say, and their blocks show while that layer is
     /// turned on, except a block for an event kept here that this user hasn't declined.
-    pub fn new(air: &Air, settings: &Instance<Settings>) -> Agenda {
+    pub fn new(air: &Air, settings: &Instance<Settings>) -> Agenda { Self::build(air, settings, None) }
+
+    /// What `new` keeps, narrowed to the calendar `owner` shares with this user: the events they
+    /// hold through it (`Event::layer`) and `owner`'s busy times, whether or not the layer is
+    /// turned on in `settings`. Hidden events, blocked senders and the contacts-only filter apply
+    /// as in `new`. With no access to `owner`'s calendar it holds nothing.
+    pub fn for_calendar(air: &Air, settings: &Instance<Settings>, owner: Name) -> Agenda {
+        Self::build(air, settings, Some(owner))
+    }
+
+    fn build(air: &Air, settings: &Instance<Settings>, scope: Option<Name>) -> Agenda {
         let me = air.me();
         let records = air.instances::<EventRecord>().list().into_values();
         let busy = air.instances::<Busy>().list().into_values().collect::<Vec<_>>();
@@ -671,7 +681,10 @@ impl Agenda {
         layers.extend(live.keys().map(|owner| (*owner, Role::Availability)));
         let records = states.into_iter().zip(visible)
             .filter(|((_, state), visible)| {
-                *visible && state.event.layer(me).is_none_or(|owner| settings.calendar_shown(owner))
+                *visible && match scope {
+                    Some(owner) => state.event.layer(me) == Some(owner),
+                    None => state.event.layer(me).is_none_or(|owner| settings.calendar_shown(owner)),
+                }
             })
             .map(|((record, state), _)| {
                 let response = state.event.invitation(me);
@@ -682,7 +695,8 @@ impl Agenda {
         let shown = records.iter().filter(|(.., response)| *response != Some(Response::Declined))
             .map(|(record, ..)| record.pending().id())
             .collect::<BTreeSet<_>>();
-        let busy = live.into_iter().filter(|(owner, _)| settings.calendar_shown(*owner))
+        let busy = live.into_iter()
+            .filter(|(owner, _)| scope.map_or(settings.calendar_shown(*owner), |scope| *owner == scope))
             .flat_map(|(owner, events)| events.into_iter().map(move |event| (owner, event)))
             .filter(|(_, (id, _))| !shown.contains(id))
             .map(|(owner, (_, event))| (owner, event))

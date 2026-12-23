@@ -2038,6 +2038,16 @@ Screens (step 7):
   chevron. Blocks are sorted with events: all-day first, then by start. Screens 30 and 31 (a Shared
   tab with a read-only month per person) are superseded and not built; an
   Editor on a layer can edit from Home anyway, so "read-only" no longer holds.
+- **View Calendar** (decided 2026-12-23, Gus): a Shared with me person's page has
+  a **View Calendar** row that opens a Month titled "{display name}'s Calendar"
+  (`MonthScreen::calendar`, the nickname-or-username from `PeopleScreen::person`).
+  Home's Month is titled "My Calendar". The owner's Month lists only that
+  owner's events and, for Availability, busy blocks (`Agenda::for_calendar`),
+  with the usual trust, hidden/blocked and recurrence rules, whether or not the
+  layer is shown in Home; it never changes Show/Hide. Its Day views keep the
+  same owner, have no Create Event button, and event detail role checks are
+  unchanged. Today works as in Home. If access is gone it is empty; it never
+  falls back to anyone else's events.
 
 ------
 

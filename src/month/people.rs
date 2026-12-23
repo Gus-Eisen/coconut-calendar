@@ -230,9 +230,15 @@ impl PeopleScreen {
                 }
             };
             let sent = availability.then(|| RequestScreen::sent(ctx, owner)).flatten();
+            // Opens their calendar on its own, whether or not it's shown in Home.
+            let open = Action::run("View Calendar", move |ctx: &Context| {
+                Ok(Outcome::Open(MonthScreen::calendar(ctx, owner)))
+            });
+            let view = MonthScreen::row("View Calendar", "Only their calendar", None, Some(open));
             let displays = [
                 Some(Self::avatar(profile.as_ref())),
-                Some(EventScreen::table("Calendar", rows, vec![(icon, toggle), ("block", block)])), sent,
+                Some(EventScreen::table("Calendar", rows, vec![(icon, toggle), ("block", block)])),
+                Some(Display::list(vec![view], None)), sent,
                 Some(Self::air_name(owner, None)), Some(Display::text(instructions)),
             ];
             (username, displays.into_iter().flatten().collect())

@@ -1,5 +1,5 @@
 use chk::{Action, Activity, Context, Display, ListItem, Outcome};
-use chk::air::{Air, Id, InstanceSource};
+use chk::air::{Air, Id, Instance, InstanceSource, Name};
 use chk::profile::{Profile, PublicProfile};
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
@@ -27,28 +27,49 @@ impl MonthScreen {
     /// also brings this user's own `Busy` up to date. Today scrolls today's row (it has a badge)
     /// to the top, or as near as the list allows, and the month stays there until scrolled.
     /// Without that row, such as on a list built before midnight, it stays where it is.
-    pub fn root(ctx: &Context) -> Activity {
+    pub fn root(ctx: &Context) -> Activity { Self::activity(ctx, None) }
+
+    /// The month of the calendar `owner` shares with this user (People > Shared with me >
+    /// View Calendar), titled "{name}'s Calendar": only their events and busy times, whether or
+    /// not their layer is turned on in Home, which this view doesn't change. It has no Create
+    /// Event button, and no access to them leaves it empty.
+    pub fn calendar(ctx: &Context, owner: Name) -> Activity { Self::activity(ctx, Some(owner)) }
+
+    /// Home when `scope` is `None`, titled "My Calendar", else that owner's calendar.
+    fn activity(ctx: &Context, scope: Option<Name>) -> Activity {
         // Built on each tap, so every open gets a fresh form.
-        let create = Action::run("Create Event", |_ctx: &Context| {
+        let create = scope.is_none().then(|| Action::run("Create Event", |_ctx: &Context| {
             Ok(Outcome::Open(NewEvent::activity(None)))
-        });
+        }));
         // Day rows' ids are their dates (`month_display`).
         let today = Action::run("Today", |_ctx: &Context| {
             Ok(Outcome::Reveal(Id::hash(&Timing::today())))
         });
         let sources = Some(Self::sources(&ctx.air()));
-        Activity::view(Some(create), Some(today), None, sources, |ctx: &Context| {
+        Activity::view(create, Some(today), None, sources, move |ctx: &Context| {
             let air = ctx.air();
             let settings = Settings::open(&air);
-            let agenda = Agenda::new(&air, &settings);
+            let agenda = Self::agenda(&air, &settings, scope);
             // It compares with what's pending, so it sends nothing once it's up to date.
-            Busy::reconcile(&air, &agenda, &settings);
+            if scope.is_none() { Busy::reconcile(&air, &agenda, &settings); }
             let (now, first, zone) = (Utc::now(), Event::window_start(), Timing::device_zone());
             let months = (0..13u32).map(|month| first + Months::new(month))
-                .map(|start| Self::month_display(&agenda, start, now, zone))
+                .map(|start| Self::month_display(&agenda, scope, start, now, zone))
                 .collect();
-            ("Calendar".to_string(), months)
+            let title = match scope {
+                None => "My Calendar".to_string(),
+                Some(owner) => format!("{}'s Calendar", PeopleScreen::person(ctx, &settings, owner).1),
+            };
+            (title, months)
         })
+    }
+
+    /// What Home and the Day view list: everything, or only `scope`'s shared calendar.
+    fn agenda(air: &Air, settings: &Instance<Settings>, scope: Option<Name>) -> Agenda {
+        match scope {
+            None => Agenda::new(air, settings),
+            Some(owner) => Agenda::for_calendar(air, settings, owner),
+        }
     }
 
     /// What every Coconut view that shows events or people rebuilds on.
@@ -70,7 +91,9 @@ impl MonthScreen {
     }
 
     /// One month's list, from its first day `start`: a row per day, each opening that day.
-    fn month_display(agenda: &Agenda, start: NaiveDate, now: DateTime<Utc>, zone: Tz) -> Display {
+    fn month_display(
+        agenda: &Agenda, scope: Option<Name>, start: NaiveDate, now: DateTime<Utc>, zone: Tz,
+    ) -> Display {
         // Today's badge uses the same captured instant throughout the month.
         let today = now.with_timezone(&zone).date_naive();
         let end = start + Months::new(1);
@@ -86,7 +109,7 @@ impl MonthScreen {
             };
             // Built on each tap: building every day's view on each rebuild would be wasted.
             let open = Action::run("Open", move |ctx: &Context| {
-                Ok(Outcome::Open(DayScreen::activity(ctx, day)))
+                Ok(Outcome::Open(DayScreen::activity(ctx, day, scope)))
             });
             let summary = Self::summary(entries, day, zone);
             let row = Self::row(&day.day().to_string(), &weekday, summary, Some(open));
@@ -126,9 +149,10 @@ impl DayScreen {
     /// Create Event button that starts the new-event flow on this day. A shown Availability
     /// layer's busy block is a row titled "Busy" with its owner and time and no detail page,
     /// among the events: all-day ones first, then by start.
-    pub fn activity(ctx: &Context, day: NaiveDate) -> Activity {
-        // A past day can't get a new event: the forms only make today or later.
-        let create = (day >= Timing::today()).then(|| {
+    pub fn activity(ctx: &Context, day: NaiveDate, scope: Option<Name>) -> Activity {
+        // A past day can't get a new event: the forms only make today or later. Nor can
+        // another owner's calendar, which has the same `scope` as the month it opened from.
+        let create = (scope.is_none() && day >= Timing::today()).then(|| {
             Action::run("Create Event", move |_ctx: &Context| {
                 Ok(Outcome::Open(NewEvent::activity(Some(day))))
             })
@@ -136,7 +160,7 @@ impl DayScreen {
         Activity::view(create, None, None, Some(MonthScreen::sources(&ctx.air())), move |ctx: &Context| {
             let (air, zone) = (ctx.air(), Timing::device_zone());
             let (me, settings) = (air.me(), Settings::open(&air));
-            let agenda = Agenda::new(&air, &settings);
+            let agenda = MonthScreen::agenda(&air, &settings, scope);
             // The right side is for the event's time, so a busy block's time goes in the subtitle.
             let busy = agenda.busy_on(day, zone).into_iter().map(|(owner, timing)| {
                 let owner = PeopleScreen::person(ctx, &settings, owner).1;
