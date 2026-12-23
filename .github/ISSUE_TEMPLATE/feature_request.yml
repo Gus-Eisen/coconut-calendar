@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new capability or an improvement to Coconut Calendar.
+title: '[Feature] '
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check existing issues first. Do not include private calendar or contact data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to accomplish, and what is difficult about the current experience?
+    validations:
+      required: true
+  - type: textarea
+    id: desired-behavior
+    attributes:
+      label: Desired behavior
+      description: Describe the experience you would like and how it would help.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or additional context (optional)
+      description: Include any tradeoffs, workarounds, or redacted mockups that would help explain the request.
