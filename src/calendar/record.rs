@@ -179,20 +179,20 @@ impl EventRecord {
     /// the old series told to end. If that last message is lost, the rest shows twice, never
     /// zero times. Sends nothing unless this user may change the repeat and everything
     /// `changes` sets (`Delete` when deleting), `changes` sets something, and its new time
-    /// still fits the rule.
-    pub fn split_series(air: &Air, series: &mut Instance<EventRecord>, from: NaiveDate, changes: Option<Override>) {
+    /// still fits the rule. Returns the new series' record only when the rest was split off.
+    pub fn split_series(air: &Air, series: &mut Instance<EventRecord>, from: NaiveDate, changes: Option<Override>) -> Option<Instance<EventRecord>> {
         let me = air.me();
         let event = {
             let state = series.pending();
-            if state.replaced_by.is_some() || state.event.deleted { return; }
+            if state.replaced_by.is_some() || state.event.deleted { return None; }
             state.event.clone()
         };
         let mut actions = changes.as_ref().map_or(vec![Action::Delete], Override::actions);
-        if actions.is_empty() { return; }
+        if actions.is_empty() { return None; }
         actions.push(Action::Recurrence);
         let start = event.timing.start_date();
         let first = event.recurrence.as_ref().and_then(|rule| rule.first(start));
-        if !event.allows(me, &actions) || first.is_none() { return; }
+        if !event.allows(me, &actions) || first.is_none() { return None; }
         let text = |value: Option<&str>| value.map(str::to_string);
         if first == Some(from) {
             let messages = match changes {
@@ -208,13 +208,13 @@ impl EventRecord {
                 ].into_iter().flatten().collect(),
             };
             for message in messages { series.send(message); }
-            return;
+            return None;
         }
-        let Some((head, mut tail)) = event.split(from) else { return };
+        let (head, mut tail) = event.split(from)?;
         let end = EventMessage::SetRecurrence { recurrence: Some(head) };
         let Some(changes) = changes else {
             series.send(end);
-            return;
+            return None;
         };
         if let Some(title) = changes.title() { tail.title = title.to_string(); }
         if let Some(location) = changes.location() { tail.location = text(location); }
@@ -223,7 +223,7 @@ impl EventRecord {
         if let Some(timing) = changes.timing() {
             // `retime` ignores a time the moved rule doesn't fit.
             tail.retime(*timing);
-            if tail.timing != *timing { return; }
+            if tail.timing != *timing { return None; }
         }
         let exceptions = tail.recurrence.as_mut()
             .map(|rule| std::mem::take(rule.exceptions_mut())).unwrap_or_default();
@@ -244,6 +244,7 @@ impl EventRecord {
             }
         }
         series.send(end);
+        Some(record)
     }
 
     /// Stops sharing upcoming events: takes `name` off every event this user holds that isn't

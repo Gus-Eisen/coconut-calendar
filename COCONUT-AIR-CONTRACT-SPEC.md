@@ -540,8 +540,15 @@ one-step radio titled **Which Events?**:
     date, can move the start anywhere from today up to Until, and its review
     warns about the single changes the new series drops.
   - Delete > This and following has no confirmation step, like Whole series.
-  - After a split, the detail page still follows the old series; the tapped
-    date is now past its end, so it shows the old series' first occurrence.
+  - After a split that makes a new series (Edit details or Change time), the
+    flow closes its pages and the old detail page under it
+    (`Outcome::BackAndOpen`) and opens the new series' detail page on its
+    first remaining occurrence (skipping cancelled or detached dates), so a
+    retimed rest opens on its new date. If none remain, it returns to the parent
+    list. `split_series`
+    returns the new series' record for this, and `None` when nothing was split
+    off (first occurrence, delete, no change), which goes back one page as
+    before. Delete > This and following goes back to the day screen as before.
     See the `split_series` flow in section 2.
 
 A changed occurrence's detail page shows the line "This occurrence was
@@ -746,12 +753,12 @@ Changed:
   was started from.
 - **Edit pages.** Edit details (whole series, one occurrence, or this and
   following events), Rename and Rename (you) are `view_and_edit_then` pages.
-  Save is on only when a value changed, and a successful save returns
-  (`Outcome::Back(1)`) to the page the edit was opened from, as before: the
-  event's detail page, or the person's page. On a repeating event the scope
-  step ("Which Events?") is replaced by the edit page, so Save still returns
-  to the detail page; Back leaves without saving. Other `view_and_edit` pages
-  are unchanged.
+  Save is on only when a value changed, and a successful save normally returns
+  (`Outcome::Back(1)`) to the event's detail page or the person's page. On a
+  repeating event the scope step ("Which Events?") is replaced by the edit
+  page. When This and following makes a new series, Save replaces the old
+  detail with the new series' detail (`Outcome::BackAndOpen(2, activity)`).
+  Back leaves without saving. Other `view_and_edit` pages are unchanged.
 - **Additional options.** The New Event Review is static and core-only
   (Title, Category, timing), built once from the validated event, so it never
   shows Location, Info or Link and can't go stale. Its Additional options
@@ -1313,6 +1320,7 @@ times. As built:
   4. Only then is `SetRecurrence` (ending the day before `from`) sent to the
      old series, which prunes its exceptions, single answers and occurrence
      proposals on or after `from`.
+  5. The new series' record is returned, so the client can open its detail page.
 - The old series ends by `until`, even if it ended by `count`. The new series
   keeps `until` or `count`; a `count` goes down by the rule dates before
   `from` (cancelled and detached dates included).

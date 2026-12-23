@@ -103,7 +103,8 @@ impl ChangeTime {
                         // `current` is the series' time on `date`.
                         let mut changes = Override::default();
                         changes.set_timing(timing, Some(current));
-                        EventRecord::split_series(&ctx.air(), &mut record, date, Some(changes));
+                        let tail = EventRecord::split_series(&ctx.air(), &mut record, date, Some(changes));
+                        return Ok(EventScreen::split_outcome(ctx, tail));
                     }
                 }
                 Ok(Outcome::Back(1))

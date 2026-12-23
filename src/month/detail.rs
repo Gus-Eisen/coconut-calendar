@@ -183,6 +183,28 @@ impl EventScreen {
         }
     }
 
+    /// Where a save that may have split a series goes: back past both old pages, then to the detail page
+    /// of the new series' first occurrence when there is one, or just back one page when not.
+    pub fn split_outcome(ctx: &Context, tail: Option<Instance<EventRecord>>) -> Outcome {
+        let Some(tail) = tail else { return Outcome::Back(1) };
+        let Some(event) = tail.pending().event().cloned() else { return Outcome::Back(1) };
+        let start = event.timing().start_date();
+        let first = match event.recurrence() {
+            Some(rule) => {
+                let last = rule.last(start);
+                std::iter::successors(rule.first(start), |date| rule.next(*date, start))
+                    .take_while(|date| last.is_none_or(|last| *date <= last))
+                    .find(|date| !matches!(event.exception(*date),
+                        Some(Exception::Cancelled | Exception::Detached { .. })))
+            }
+            None => Some(start),
+        };
+        match first {
+            Some(first) => Outcome::BackAndOpen(2, Self::activity(ctx, tail, first)),
+            None => Outcome::Back(2),
+        }
+    }
+
     /// The "Which Events?" step: it runs `this` (This occurrence), `following` (This and
     /// following events, between the two when it's set) or `whole` (Whole series). chk selects
     /// the first option, so This occurrence is first. Each is written as if run from the page
@@ -203,6 +225,7 @@ impl EventScreen {
             };
             match run(ctx)? {
                 Outcome::Back(pages) => Ok(Outcome::Back(pages + 1)),
+                Outcome::BackAndOpen(pages, activity) => Ok(Outcome::BackAndOpen(pages + 1, activity)),
                 outcome => Ok(outcome),
             }
         })
@@ -446,7 +469,7 @@ impl EventScreen {
     fn edit_details(record: Instance<EventRecord>, event: &Event) -> Activity {
         Self::details_page(event, move |_ctx, title, location, info, link| {
             // Compare against the live event so updates received while editing are considered.
-            let Some(event) = record.pending().event().cloned() else { return };
+            let Some(event) = record.pending().event().cloned() else { return Outcome::Back(1) };
             let messages = [
                 (title != event.title()).then_some(EventMessage::SetTitle { title }),
                 (location.as_deref() != event.location())
@@ -455,6 +478,7 @@ impl EventScreen {
                 (link.as_deref() != event.link()).then_some(EventMessage::SetLink { link }),
             ];
             for message in messages.into_iter().flatten() { record.clone().send(message); }
+            Outcome::Back(1)
         })
     }
 
@@ -469,27 +493,31 @@ impl EventScreen {
                 changes.set_info(info, series.info());
                 changes.set_link(link, series.link());
             });
+            Outcome::Back(1)
         })
     }
 
     /// Edit details for this and following events: filled with the series' values. Save splits
-    /// the series at `date` (`EventRecord::split_series`) with the fields that differ from them.
+    /// the series at `date` (`EventRecord::split_series`) with the fields that differ from them,
+    /// then opens the new series' detail page in place of this page and the old detail page.
     fn edit_following(record: Instance<EventRecord>, date: NaiveDate, series: &Event) -> Activity {
         Self::details_page(series, move |ctx, title, location, info, link| {
-            let Some(series) = record.pending().event().cloned() else { return };
+            let Some(series) = record.pending().event().cloned() else { return Outcome::Back(1) };
             let mut changes = Override::default();
             changes.set_title(title, series.title());
             changes.set_location(location, series.location());
             changes.set_info(info, series.info());
             changes.set_link(link, series.link());
-            EventRecord::split_series(&ctx.air(), &mut record.clone(), date, Some(changes));
+            let tail = EventRecord::split_series(&ctx.air(), &mut record.clone(), date, Some(changes));
+            Self::split_outcome(ctx, tail)
         })
     }
 
     /// The Edit details page, filled with `event`'s values. Save trims every field once and
-    /// hands `save` the title, location, info and link. chk keeps Save off while the title is
-    /// blank or the link is invalid, and a save returns to the page the edit started from.
-    fn details_page(event: &Event, save: impl Fn(&Context, String, Option<String>, Option<String>, Option<String>) + 'static) -> Activity {
+    /// hands `save` the title, location, info and link, and goes where `save` says: usually
+    /// back to the page the edit started from. chk keeps Save off while the title is blank or
+    /// the link is invalid.
+    fn details_page(event: &Event, save: impl Fn(&Context, String, Option<String>, Option<String>, Option<String>) -> Outcome + 'static) -> Activity {
         let values = [
             event.title(), event.location().unwrap_or(""), event.info().unwrap_or(""),
             event.link().unwrap_or(""),
@@ -509,8 +537,7 @@ impl EventScreen {
             ] = values else { unreachable!() };
             let title = Event::optional(title).ok_or_else(|| "Title can't be blank.".to_string())?;
             let link = Event::web_link(link).map_err(str::to_string)?;
-            save(ctx, title, Event::optional(location), Event::optional(info), link);
-            Ok(Outcome::Back(1))
+            Ok(save(ctx, title, Event::optional(location), Event::optional(info), link))
         })
     }
 
