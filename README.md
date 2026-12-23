@@ -11,6 +11,11 @@ simple to create an event and decide what others can see and do. Let a colleague
 are busy without revealing the event details. Give a trusted person permission to manage your
 calendar, or invite someone to just one event.
 
+<p align="center">
+  <img src="docs/screenshots/month-view.png" width="340" alt="Coconut Month view showing a week of flights, meetings, tennis practice, and a three-event day">
+</p>
+<p align="center"><em>Month view on iOS, populated with example events.</em></p>
+
 ## Your AI agent is a first-class citizen
 
 An AIR-enabled AI agent can have its own identity and be granted calendar permissions just like
