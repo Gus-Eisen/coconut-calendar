@@ -1,5 +1,5 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index 4b4b756..539a31c 100644
+index 4b4b756..662b4b5 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -8,7 +8,7 @@ pub use prism::Context as NativeContext;
@@ -103,7 +103,7 @@ index 4b4b756..539a31c 100644
              .try_fold(true, |valid, page| {
                  let view = ActivityView::in_page(page.as_mut());
                  let answers = view.values();
-@@ -989,16 +1012,17 @@ impl ActivityView {
+@@ -989,19 +1012,24 @@ impl ActivityView {
              ctx.emit(NavigationEvent::Next);
              return vec![];
          }
@@ -124,7 +124,14 @@ index 4b4b756..539a31c 100644
              Ok(chk::Outcome::Back(count)) => {
                  for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
              }
-@@ -1629,8 +1653,9 @@ impl ActivityView {
++            Ok(chk::Outcome::BackAndOpen(count, next)) => {
++                for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
++                ActivityView::show(ctx, &view.theme, next, None);
++            }
+             Ok(chk::Outcome::Confirmation {title, message, avatar}) => {
+                 let theme = view.theme.clone();
+                 let next = ActivityView::confirmation(ctx, &theme, title, message, avatar);
+@@ -1629,8 +1657,9 @@ impl ActivityView {
                      theme, id, value, (!collect).then_some(label.as_str()), placeholder.as_deref(), None, None,
                  )))
              }
@@ -136,7 +143,7 @@ index 4b4b756..539a31c 100644
                  Box::new(RadioSelector::new(theme, index, options.iter().map(|(label, description)| (
                      label.as_str(), description.as_str(),
                      Box::new(|_: &mut Context, _: &Theme| {}) as Box<dyn pelican_ui::Callback>,
-@@ -1785,24 +1810,7 @@ impl ActivityView {
+@@ -1785,24 +1814,7 @@ impl ActivityView {
                      ctx.emit(NavigationChanged);
                  }
                  match result {
@@ -162,7 +169,7 @@ index 4b4b756..539a31c 100644
                      Err(message) => {
                          let header = Header::stack(theme, action.label(), None);
                          let (loading_theme, loading_header) = (theme.clone(), header.clone());
-@@ -1826,6 +1834,143 @@ impl ActivityView {
+@@ -1826,6 +1838,147 @@ impl ActivityView {
          })
      }
  
@@ -187,6 +194,10 @@ index 4b4b756..539a31c 100644
 +            chk::Outcome::Reveal(id) => ctx.emit(RevealItem(id)),
 +            chk::Outcome::Back(count) => {
 +                for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
++            }
++            chk::Outcome::BackAndOpen(count, activity) => {
++                for _ in 0..count {ctx.emit(NavigationEvent::Reset);}
++                ActivityView::show(ctx, theme, activity, None);
 +            }
 +            chk::Outcome::Select(item) => ActivityView::receive(ctx, target, Err(item)),
 +            chk::Outcome::None => {}
@@ -306,7 +317,7 @@ index 4b4b756..539a31c 100644
      pub fn action_icon(action: &chk::Action) -> Icons {
          match action {
              chk::Action::Open {icon, ..} => ActivityView::icon(icon),
-@@ -2142,6 +2287,49 @@ impl ActivityView {
+@@ -2142,6 +2295,49 @@ impl ActivityView {
      }
  }
  
@@ -356,7 +367,7 @@ index 4b4b756..539a31c 100644
  impl fmt::Debug for ActivityView {
      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
          f.debug_struct("ActivityView").field("page", &self.page).finish_non_exhaustive()
-@@ -2168,6 +2356,11 @@ impl Drawable for ActivityView {
+@@ -2168,6 +2364,11 @@ impl Drawable for ActivityView {
          instructions
      }
      fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {

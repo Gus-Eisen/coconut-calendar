@@ -1,5 +1,5 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index 8d65a9d..f85e1f8 100644
+index 8d65a9d..d7166d3 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -192,6 +192,7 @@ pub enum Get {
@@ -60,7 +60,7 @@ index 8d65a9d..f85e1f8 100644
              Activity::ViewAndInput {submit, ..} => {
                  submit(ctx, &values[0])?;
                  Ok(Outcome::None)
-@@ -583,6 +596,11 @@ pub struct ListItem {
+@@ -583,7 +596,14 @@ pub struct ListItem {
  pub enum Outcome {
      None,
      Open(Activity),
@@ -70,5 +70,8 @@ index 8d65a9d..f85e1f8 100644
 +    /// Brings the item with this id in the current view's lists into view.
 +    Reveal(Id),
      Back(usize),
++    /// Discards that many pages as `Back` does, then opens the activity as a new page.
++    BackAndOpen(usize, Activity),
      Select(ListItem),
      Confirmation {
+         title: String,
