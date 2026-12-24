@@ -2352,6 +2352,32 @@ event detail page, and notifications are out of 1.0.
 - A contacts app in the ramp stack (today "contacts" are chk `Profile`s on the
   device plus People defaults; events from anyone else are dropped silently).
 
+### Product roadmap (priority order)
+
+Decided 2026-12-24 (Gus), following a comparison with Google Calendar.
+The order below ranks product priorities, not release commitments or an
+implementation sequence. The existing 1.0 scope remains unchanged until we
+agree on a plan for these items.
+
+1. **External calendar invitations.** Exchange invitations with people outside
+   Coconut (including Google Calendar and Outlook), with replies, updates and
+   cancellations in both directions. Prefer open calendaring standards.
+2. **Cross-platform availability.** Make Coconut reliably available on iOS,
+   Android and desktop, with consistent behavior and synchronization.
+3. **Reminders and notifications.** Support event reminders and timely notices
+   of new invitations, changes and cancellations.
+4. **AI agent integration.** Demonstrate an AIR-enabled agent using its own
+   identity to manage a calendar within the permissions granted by its owner.
+5. **Recovery and reliability.** Verify identity and data recovery, backups,
+   offline behavior and dependable synchronization across devices.
+6. **Calendar import and export.** Provide a practical migration path and
+   portable event data, including iCalendar (.ics) support.
+7. **Daily usability improvements.** Consider search, week view, jumping to a
+   date, faster event creation and clearer summaries of days with many events.
+
+For each item, agree on the requirements, dependencies, acceptance criteria and
+implementation plan before changing the spec's feature scope or the code.
+
 ------
 
 ## 6. Open questions from design v1
