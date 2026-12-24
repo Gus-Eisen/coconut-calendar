@@ -4,6 +4,12 @@
 
 <h1 align="center">Coconut Calendar</h1>
 
+<p align="center"><strong>Your calendar. Your data. Your rules.</strong></p>
+
+Coconut is built around privacy and individual ownership. You decide who can access your calendar,
+what they can see, and what they can change. No central platform should be able to ban you from
+your own calendar.
+
 <p align="center"><strong>Share your calendar with others on your terms. Your AI agent is a first-class citizen.</strong></p>
 
 Not everyone you coordinate with needs to know everything on your calendar. Coconut makes it
