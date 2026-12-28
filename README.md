@@ -51,8 +51,8 @@ Coconut builds collaboration around individual events and the access you grant.
 
 ## Development status
 
-- **iOS:** [v0.1.5](https://github.com/Gus-Eisen/coconut-calendar/releases/tag/v0.1.5),
-  TestFlight build 7, is the current beta release for internal testing.
+- **iOS:** [v0.1.6](https://github.com/Gus-Eisen/coconut-calendar/releases/tag/v0.1.6),
+  TestFlight build 8, is the current beta release for internal testing.
 - **Linux:** a clean Ubuntu 24.04 build has passed locked Cargo check and unit-test validation
   using the pinned dependency stack. Desktop runtime and platform-specific features still need
   validation; Linux is not a released desktop app.

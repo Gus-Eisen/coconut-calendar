@@ -70,7 +70,10 @@ Releasing is a separate maintainer step, not part of an ordinary contribution:
 3. Publish a matching GitHub prerelease from the tag and TestFlight What to Test notes. Keep
    the exact release archive and its matching dSYM privately for crash symbolication.
 
-Release builds use `trim-paths = "object"` to sanitize Rust build paths. This does not
+Release builds use `trim-paths = "object"` to sanitize Rust build paths and
+`debug = "line-tables-only"` to retain source locations for crash analysis. For iOS releases,
+set `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` during Piston deployment and retain the
+resulting dSYM (or generate it with `dsymutil` before cleaning build artifacts). This does not
 guarantee identical signed iOS artifacts or remove paths embedded by native tools. Keep any
 matching dSYMs and `*.trim-paths.json` path maps privately with the release archive; do not
 include path maps in distributed artifacts. Verify symbolication on each signed release.
