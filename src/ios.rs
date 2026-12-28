@@ -1,7 +1,8 @@
 use async_channel::{Receiver, Sender};
 use chk::{Action, Activity, App, Display, Name};
 use chrono::Timelike;
-use pelican_chk::{ActivityView, Application, Theme};
+use pelican_chk::{ActivityView, Application, Color, Theme};
+use pelican_ui::theme::Button;
 use prism::{Context, drawable::{Component, Drawable}, events::{OnChange, on_change}};
 use ptsd::layout::Stack;
 use std::{fs::File, os::fd::{FromRawFd, RawFd}, sync::LazyLock};
@@ -36,7 +37,9 @@ struct Calendar {
 #[on_change(async { self.inbox.recv().await.unwrap() })]
 impl OnChange<Preview> for Calendar {
     fn on_change(&mut self, ctx: &mut Context, preview: Preview) {
-        let theme = ctx.resource::<Theme>().unwrap();
+        let mut theme = ctx.resource::<Theme>().unwrap();
+        // Keep the white action label legible against Coconut red.
+        Button::map(theme.colors_mut(), true, Color::from_hex("#cd2932", 255));
         ActivityView::show(ctx, &theme, Self::activity(ctx.air.me(), preview), None);
     }
 }
@@ -48,7 +51,7 @@ impl Calendar {
             Err(message) => {
                 let close = Action::run("Close", |_| Ok(chk::Outcome::Back(1)));
                 return Activity::view(Some(close), None, None, None, move |_| {
-                    ("Can’t Add Invitation".into(), vec![Display::text(message)])
+                    ("Invitation".into(), vec![Display::text(message)])
                 });
             }
         };
@@ -61,7 +64,7 @@ impl Calendar {
             EventRecord::import(&air, &invitation)?;
             Ok(EventScreen::done("Invitation", "Private event added. No RSVP was sent."))
         });
-        Activity::view(Some(add), Some(Action::Cancel), None, None, move |_| {
+        Activity::view(Some(add), None, Some(("close", Action::Cancel, false)), None, move |_| {
             ("Invitation".into(), content.clone())
         })
     }
@@ -138,8 +141,10 @@ mod tests {
         }
         let activity = Calendar::activity(Name::orange_me(), preview);
         let Activity::View {
-            primary: Some(add), secondary: Some(Action::Cancel), instances: None, ..
+            primary: Some(add), secondary: None, utility: Some((icon, Action::Cancel, false)),
+            instances: None, ..
         } = activity else { panic!() };
+        assert_eq!(icon, "close");
         assert_eq!(add.label(), "Add to Calendar");
         drop(add);
         open();
