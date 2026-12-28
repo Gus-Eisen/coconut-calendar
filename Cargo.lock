@@ -917,8 +917,10 @@ dependencies = [
  "chrono-tz",
  "iana-time-zone",
  "include_dir",
+ "linkify",
  "pelican-chk",
  "pelican_ui",
+ "postcard",
  "ramp2",
  "serde",
 ]

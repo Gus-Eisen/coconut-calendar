@@ -1,7 +1,6 @@
 use std::{fs::File, os::fd::{FromRawFd, RawFd}};
 
-mod invitation;
-use invitation::Invitation;
+use crate::Invitation;
 
 /// Takes ownership of the coordinated, read-only descriptor. Returns the UTF-8 byte count,
 /// or zero if the file cannot be previewed.
@@ -28,7 +27,7 @@ mod tests {
     fn previews_from_an_open_file_and_respects_output_capacity() {
         let mut buffer = [0; 2048];
         for capacity in [8, buffer.len()] {
-            let file = File::open("src/ios/invitation/request.ics").unwrap();
+            let file = File::open("src/calendar/invitation/request.ics").unwrap();
             let count = unsafe {
                 coconut_invitation_preview(file.into_raw_fd(), buffer.as_mut_ptr(), capacity)
             };

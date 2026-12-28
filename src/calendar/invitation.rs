@@ -2,8 +2,9 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Timelike};
 use chrono_tz::Tz;
 use std::{collections::HashMap, io::Read};
 
+use super::Timing;
+
 pub struct Invitation {
-    method: String,
     uid: String,
     summary: String,
     organizer: String,
@@ -45,6 +46,17 @@ impl Invitation {
         calendar.invitation()
     }
 
+    pub fn uid(&self) -> &str { &self.uid }
+    pub fn organizer(&self) -> &str { &self.organizer }
+    pub fn title(&self) -> &str { &self.summary }
+
+    pub fn timing(&self) -> Timing {
+        Timing::Timed {
+            start: self.start.naive_local(), end: self.end.naive_local(),
+            time_zone: self.start.timezone(),
+        }
+    }
+
     pub fn message(&self) -> String {
         let format = if self.start.second() == 0 && self.end.second() == 0 {
             "%b %-d, %Y · %-I:%M %p %Z"
@@ -52,9 +64,9 @@ impl Invitation {
             "%b %-d, %Y · %-I:%M:%S %p %Z"
         };
         format!(
-            "{}\n\nOrganizer (unverified)\n{}\n\nStarts {}\nEnds {}\n{}\n\n{} · {}",
+            "{}\n\nOrganizer (unverified)\n{}\n\nStarts {}\nEnds {}\n{}",
             self.summary, self.organizer, self.start.format(format), self.end.format(format),
-            self.start.timezone(), self.method, self.uid,
+            self.start.timezone(),
         )
     }
 }
@@ -117,8 +129,9 @@ impl<'a> Calendar<'a> {
             (Event, "ATTENDEE") => return property.mailbox().map(|_| ()),
             (Event, "ORGANIZER" | "UID" | "SUMMARY" | "DTSTART" | "DTEND") => {}
             (Event, "STATUS") if matches!(value, "CONFIRMED" | "TENTATIVE") => {}
+            (Event, "SEQUENCE") if value == "0" => {}
             (Event, "DTSTAMP" | "CREATED" | "LAST-MODIFIED" | "DESCRIPTION" | "LOCATION" |
-                "SEQUENCE" | "TRANSP" | "X-MICROSOFT-CDO-OWNERAPPTID" | "INVITATION-TOKEN" |
+                "TRANSP" | "X-MICROSOFT-CDO-OWNERAPPTID" | "INVITATION-TOKEN" |
                 "GUEST-CANNOT-INVITE-OTHERS") => {}
             _ => return None,
         }
@@ -128,15 +141,19 @@ impl<'a> Calendar<'a> {
     fn invitation(self) -> Option<Invitation> {
         if self.section != Section::End { return None; }
         self.fields.get("VERSION")?;
+        self.fields.get("METHOD")?;
         let start = self.fields.get("DTSTART")?.time()?;
         let end = self.fields.get("DTEND")?.time()?;
         if end <= start || end.timezone() != start.timezone()
             || self.zone.is_some_and(|zone| zone != start.timezone()) { return None; }
         let uid = self.fields.get("UID")?.text()?;
         if uid.contains('\n') { return None; }
+        let summary = self.fields.get("SUMMARY")?.text()?.replace('\n', " ").trim().to_string();
+        let mut links = linkify::LinkFinder::new();
+        links.kinds(&[linkify::LinkKind::Url]).url_must_have_scheme(false);
+        if summary.contains("://") || links.links(&summary).next().is_some() { return None; }
         Some(Invitation {
-            method: self.fields.get("METHOD")?.value.to_ascii_uppercase(),
-            uid, summary: self.fields.get("SUMMARY")?.text()?.replace('\n', " "),
+            uid, summary,
             organizer: self.fields.get("ORGANIZER")?.mailbox()?.into(), start, end,
         })
     }

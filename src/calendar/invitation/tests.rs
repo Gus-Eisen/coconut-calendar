@@ -5,7 +5,6 @@ fn folded_request_preserves_identity_and_resolves_the_iana_zone() {
     let sample = include_str!("request.ics");
     for input in [sample.to_owned(), sample.replace('\n', "\r\n")] {
         let event = Invitation::read(input.as_bytes()).unwrap();
-        assert_eq!(event.method, "REQUEST");
         assert_eq!(event.uid, "example-event-01@example.invalid");
         assert_eq!(event.organizer, "organizer@example.invalid");
         assert_eq!(event.summary, "Coconut interoperability TEST — no meeting");
@@ -38,6 +37,10 @@ fn rejects_unsupported_or_ambiguous_requests() {
     for (from, to) in [
         ("METHOD:REQUEST", "METHOD:CANCEL"), ("STATUS:CONFIRMED", "STATUS:CANCELLED"),
         ("METHOD:REQUEST", "METHOD:REQUEST\nmethod:request"), ("VERSION:2.0", "VERSION:1.0"),
+        ("SEQUENCE:0", "SEQUENCE:1"), ("SEQUENCE:0", "SEQUENCE:-1"),
+        ("SEQUENCE:0", "SEQUENCE:"), ("SEQUENCE:0", "SEQUENCE:bad"),
+        ("SUMMARY:", "SUMMARY:https://example.invalid/?token=secret "),
+        ("SUMMARY:", "SUMMARY:meet.google.com/abc "),
         ("UID:", "UID:second\nUID:"), ("UID:", "X-UID:"), ("SUMMARY:", "SUMMARY:bad\\x"),
         ("SUMMARY:", "SUMMARY:\u{202e}spoof"), ("SUMMARY:", "SUMMARY:\0"),
         ("CN=Bob", "SENT-BY=\"mailto:b@example.invalid\""), ("CN=Bob", "CN=\"unterminated"),
