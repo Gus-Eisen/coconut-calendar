@@ -7,7 +7,7 @@ requests, and keep pull requests small and focused.
 
 Use a fresh parent directory so the pinned RAMP sibling repositories cannot conflict with
 other development checkouts. Install Git, Bash, curl, patch, a native build toolchain and
-Rust (1.100.1 was verified for this build). macOS/iOS builds need Xcode's SDK and tools.
+Rust 1.101.0 (the toolchain pinned in CI; release path trimming requires Cargo 1.101 or newer). macOS/iOS builds need Xcode's SDK and tools.
 On Ubuntu 24.04, install the tested Linux development dependencies:
 
 ```sh
@@ -23,8 +23,8 @@ From a fresh parent directory (substitute your fork's clone URL if contributing 
 ```sh
 git clone https://github.com/Gus-Eisen/coconut-calendar.git
 cd coconut-calendar
-rustup toolchain install 1.100.1 --profile minimal
-export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install 1.101.0 --profile minimal
+export RUSTUP_TOOLCHAIN=1.101.0
 bash scripts/bootstrap-siblings.sh
 cargo check --locked --all-targets
 cargo test --locked --all-targets
@@ -69,6 +69,14 @@ Releasing is a separate maintainer step, not part of an ordinary contribution:
    intended TestFlight version and build before sharing it with internal testers.
 3. Publish a matching GitHub prerelease from the tag and TestFlight What to Test notes. Keep
    the exact release archive and its matching dSYM privately for crash symbolication.
+
+Release builds use `trim-paths = "object"` to sanitize Rust build paths and
+`debug = "line-tables-only"` to retain source locations for crash analysis. For iOS releases,
+set `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` during Piston deployment and retain the
+resulting dSYM (or generate it with `dsymutil` before cleaning build artifacts). This does not
+guarantee identical signed iOS artifacts or remove paths embedded by native tools. Keep any
+matching dSYMs and `*.trim-paths.json` path maps privately with the release archive; do not
+include path maps in distributed artifacts. Verify symbolication on each signed release.
 
 Never publish a crate or upload a signed build as part of a routine PR. Do not share signing
 credentials, private keys or provisioning material.
