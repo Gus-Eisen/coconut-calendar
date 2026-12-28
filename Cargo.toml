@@ -55,6 +55,9 @@ state = "prepared"
 name="main"
 crate-type=["staticlib", "cdylib", "rlib"]
 
+[profile.release]
+trim-paths = "object"
+
 [profile.dev.package.swash]
 opt-level = 3
 [profile.dev.package.skrifa]
