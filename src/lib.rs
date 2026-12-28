@@ -2,6 +2,8 @@ use chk::{App, Appearance, Color, Context, Root};
 
 mod calendar;
 pub use calendar::*;
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod ios;
 mod month;
 pub use month::*;
 
