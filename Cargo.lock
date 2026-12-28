@@ -913,6 +913,7 @@ name = "coconut-calendar"
 version = "0.1.5"
 dependencies = [
  "async-channel",
+ "cc",
  "chk",
  "chrono",
  "chrono-tz",

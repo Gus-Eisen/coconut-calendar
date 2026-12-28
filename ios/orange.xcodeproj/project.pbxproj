@@ -12,7 +12,6 @@
 		57CD6306253C7A940098CD4A /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 57CD6305253C7A940098CD4A /* AudioToolbox.framework */; };
 		880CA76C2D4984A700B00E38 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9F1B41978FA53999AA836D0F /* Security.framework */; };
 		88141E302DAC5A6500A08D1D /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 88141E282DAC5A6500A08D1D /* main.m */; };
-		7CC8C23141864426A439338D /* InvitationScene.m in Sources */ = {isa = PBXBuildFile; fileRef = A8E02B15BBA34B0C931C75F1 /* InvitationScene.m */; platformFilter = ios; };
 		882603C62DA6BCAC00588BC3 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8826005F2DA6BC9D00588BC3 /* Cocoa.framework */; platformFilters = (macos, ); };
 		882605482DA9614200588BC3 /* ios.entitlements in Resources */ = {isa = PBXBuildFile; fileRef = 882605472DA9614200588BC3 /* ios.entitlements */; };
 		8826FE592DA5A72000588BC3 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8826FE582DA5A72000588BC3 /* AVFoundation.framework */; };
@@ -261,7 +260,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				88141E302DAC5A6500A08D1D /* main.m in Sources */,
-				7CC8C23141864426A439338D /* InvitationScene.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

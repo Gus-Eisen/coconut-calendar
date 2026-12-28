@@ -9,6 +9,11 @@ extern void coconut_invitation_open(int fd);
 @property(nonatomic) BOOL reading;
 @end
 
+// The plist alone cannot pull the scene delegate out of a static archive.
+Class coconut_invitation_scene(void) {
+    return CoconutInvitationScene.class;
+}
+
 @implementation CoconutInvitationScene
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session

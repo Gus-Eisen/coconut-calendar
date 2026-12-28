@@ -9,6 +9,11 @@ use std::{fs::File, os::fd::{FromRawFd, RawFd}, sync::LazyLock};
 
 use crate::{CoconutCalendar, EventRecord, EventScreen, Invitation};
 
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn coconut_invitation_scene() -> *const std::ffi::c_void;
+}
+
 type Preview = Result<Invitation, &'static str>;
 
 // UIKit may deliver a file before Prism has constructed the first page.
@@ -19,6 +24,8 @@ impl prism::Application for CoconutCalendar {
     fn name() -> String { <Self as App>::name() }
 
     fn new(ctx: &mut Context) -> impl Drawable {
+        #[cfg(target_os = "ios")]
+        unsafe { coconut_invitation_scene(); }
         let assets = vec![include_dir::include_dir!("$CARGO_MANIFEST_DIR/resources")];
         Calendar {
             layout: Stack::fill(), app: Application::new::<Self>(ctx, &assets),
