@@ -912,13 +912,19 @@ dependencies = [
 name = "coconut-calendar"
 version = "0.1.5"
 dependencies = [
+ "async-channel",
+ "cc",
  "chk",
  "chrono",
  "chrono-tz",
  "iana-time-zone",
  "include_dir",
+ "linkify",
  "pelican-chk",
  "pelican_ui",
+ "postcard",
+ "prism2",
+ "ptsd2",
  "ramp2",
  "serde",
 ]

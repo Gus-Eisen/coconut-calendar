@@ -2,10 +2,15 @@ use chk::{App, Appearance, Color, Context, Root};
 
 mod calendar;
 pub use calendar::*;
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod ios;
 mod month;
 pub use month::*;
 
+#[cfg(not(any(target_os = "ios", all(test, unix))))]
 pelican_chk::run!(CoconutCalendar);
+#[cfg(any(target_os = "ios", all(test, unix)))]
+ramp::run!(CoconutCalendar);
 
 pub struct CoconutCalendar;
 

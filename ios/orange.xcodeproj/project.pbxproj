@@ -49,6 +49,7 @@
 		88141E252DAC5A6500A08D1D /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
 		88141E272DAC5A6500A08D1D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		88141E282DAC5A6500A08D1D /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		A8E02B15BBA34B0C931C75F1 /* InvitationScene.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = InvitationScene.m; sourceTree = "<group>"; };
 		88141E2B2DAC5A6500A08D1D /* rust_bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = rust_bindings.h; sourceTree = "<group>"; };
 		88141E352DAC8BCF00A08D1D /* cargo_apple-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "cargo_apple-Bridging-Header.h"; sourceTree = "<group>"; };
 		88141E3C2DBBE01700A08D1D /* liborange.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = liborange.a; path = "../target/aarch64-apple-ios/debug/liborange.a"; sourceTree = "<group>"; };
@@ -121,6 +122,7 @@
 				88141E252DAC5A6500A08D1D /* bindings.h */,
 				88141E272DAC5A6500A08D1D /* Info.plist */,
 				88141E282DAC5A6500A08D1D /* main.m */,
+				A8E02B15BBA34B0C931C75F1 /* InvitationScene.m */,
 				88141E2B2DAC5A6500A08D1D /* rust_bindings.h */,
 				88141E352DAC8BCF00A08D1D /* cargo_apple-Bridging-Header.h */,
 			);
@@ -346,6 +348,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphone*]" = Coconut;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CLANG_CXX_LANGUAGE_STANDARD = "c++11";
 				CLANG_CXX_LIBRARY = "libc++";
@@ -478,6 +481,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphone*]" = Coconut;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CLANG_CXX_LANGUAGE_STANDARD = "c++11";
 				CLANG_CXX_LIBRARY = "libc++";

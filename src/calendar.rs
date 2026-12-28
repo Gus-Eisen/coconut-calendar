@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod invitation;
+pub use invitation::Invitation;
 mod timing;
 pub use timing::*;
 mod recurrence;
@@ -226,7 +228,11 @@ impl Event {
         let [Value::String(title), steps @ ..] = values else { unreachable!() };
         let (day, times) = dates.read(steps)?;
         let timing = Timing::from_start(day, times, Timing::device_zone())?;
-        Some(Event {
+        Some(Self::draft(title, timing, details))
+    }
+
+    fn draft(title: &str, timing: Timing, details: &EventDetails) -> Event {
+        Event {
             title: title.trim().to_string(),
             timing,
             location: details.location.clone(),
@@ -243,7 +249,7 @@ impl Event {
             created_by: Name::orange_me(),
             last_changed_by: Name::orange_me(),
             created: 0,
-        })
+        }
     }
 
     pub fn title(&self) -> &str { &self.title }

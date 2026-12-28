@@ -11,8 +11,9 @@ use super::{
     Role, Settings, TimeProposal, Timing,
 };
 
-/// The first state of one event's instance. `id` is random, and AIR hashes the init into the
-/// location, so every `EventInit` makes a new instance.
+mod import;
+
+/// AIR hashes the whole init into the location. Replaying an import must reuse it exactly.
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub struct EventInit {
     id: EventId,
@@ -284,15 +285,19 @@ impl EventRecord {
     /// hold it (`Event::may_hold`), except this user: AIR panics if an instance is shared with
     /// its own identity.
     fn open(air: &Air, event: Event, replaces: Option<EventId>) -> (EventId, Instance<EventRecord>) {
-        let (me, id) = (air.me(), EventId::random());
+        let id = EventId::random();
+        (id, Self::persist(air, EventInit { id, event: Box::new(event), replaces }))
+    }
+
+    fn persist(air: &Air, init: EventInit) -> Instance<EventRecord> {
+        let (me, event) = (air.me(), &init.event);
         let names = event.attendees.iter()
             .filter(|attendee| attendee.name != me && event.may_hold(attendee))
             .map(|attendee| attendee.name)
             .collect::<BTreeSet<_>>();
-        let init = EventInit { id, event: Box::new(event), replaces };
         let record = air.instances::<EventRecord>().create(init);
         for name in names { record.share(name); }
-        (id, record)
+        record
     }
 
     /// `init`'s copy of the sent event, cleaned as the edit messages clean their values. One
