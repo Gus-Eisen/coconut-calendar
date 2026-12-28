@@ -1,21 +1,107 @@
-use std::{fs::File, os::fd::{FromRawFd, RawFd}};
+use async_channel::{Receiver, Sender};
+use chk::{Action, Activity, App, Display, Name};
+use chrono::Timelike;
+use pelican_chk::{ActivityView, Application, Theme};
+use prism::{Context, drawable::{Component, Drawable}, events::{OnChange, on_change}};
+use ptsd::layout::Stack;
+use std::{fs::File, os::fd::{FromRawFd, RawFd}, sync::LazyLock};
 
-use crate::Invitation;
+use crate::{CoconutCalendar, EventRecord, EventScreen, Invitation};
 
-/// Takes ownership of the coordinated, read-only descriptor. Returns the UTF-8 byte count,
-/// or zero if the file cannot be previewed.
-///
+type Preview = Result<Invitation, &'static str>;
+
+// UIKit may deliver a file before Prism has constructed the first page.
+static INBOX: LazyLock<(Sender<Preview>, Receiver<Preview>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+
+impl prism::Application for CoconutCalendar {
+    fn name() -> String { <Self as App>::name() }
+
+    fn new(ctx: &mut Context) -> impl Drawable {
+        let assets = vec![include_dir::include_dir!("$CARGO_MANIFEST_DIR/resources")];
+        Calendar {
+            layout: Stack::fill(), app: Application::new::<Self>(ctx, &assets),
+            inbox: INBOX.1.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Component)]
+struct Calendar {
+    layout: Stack,
+    app: Application,
+    #[skip] inbox: Receiver<Preview>,
+}
+
+#[on_change(async { self.inbox.recv().await.unwrap() })]
+impl OnChange<Preview> for Calendar {
+    fn on_change(&mut self, ctx: &mut Context, preview: Preview) {
+        let theme = ctx.resource::<Theme>().unwrap();
+        ActivityView::show(ctx, &theme, Self::activity(ctx.air.me(), preview), None);
+    }
+}
+
+impl Calendar {
+    fn activity(owner: Name, preview: Preview) -> Activity {
+        let invitation = match preview {
+            Ok(invitation) => invitation,
+            Err(message) => {
+                let close = Action::run("Close", |_| Ok(chk::Outcome::Back(1)));
+                return Activity::view(Some(close), None, None, None, move |_| {
+                    ("Can’t Add Invitation".into(), vec![Display::text(message)])
+                });
+            }
+        };
+        let content = Self::details(&invitation);
+        let add = Action::run("Add to Calendar", move |ctx| {
+            let air = ctx.air();
+            if air.me() != owner {
+                return Err("Your profile changed. Open the invitation again.".into());
+            }
+            EventRecord::import(&air, &invitation)?;
+            Ok(EventScreen::done("Invitation", "Private event added. No RSVP was sent."))
+        });
+        Activity::view(Some(add), Some(Action::Cancel), None, None, move |_| {
+            ("Invitation".into(), content.clone())
+        })
+    }
+
+    fn details(invitation: &Invitation) -> Vec<Display> {
+        let (start, end) = (invitation.start(), invitation.end());
+        let format = if start.second() == 0 && end.second() == 0 {
+            "%b %-d, %Y · %-I:%M %p %Z"
+        } else {
+            "%b %-d, %Y · %-I:%M:%S %p %Z"
+        };
+        vec![
+            Display::data("Unverified event", invitation.title(), vec![]),
+            Display::data("When", format!(
+                "Starts {}\nEnds {}\n{}", start.format(format), end.format(format), start.timezone(),
+            ), vec![]),
+            Display::data("Organizer (unverified)", invitation.organizer(), vec![]),
+            Display::text("Adds a private copy. No guests are invited and no RSVP is sent."),
+            Display::text("If you share availability, this time will appear as busy."),
+        ]
+    }
+}
+
 /// # Safety
-/// The caller must transfer an open descriptor and provide capacity writable bytes at output.
+/// Transfer one open descriptor, or a negative value when no file could be opened.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn coconut_invitation_preview(fd: RawFd, output: *mut u8, capacity: usize) -> usize {
-    let file = unsafe { File::from_raw_fd(fd) };
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) { return 0; }
-    let Some(invitation) = Invitation::read(file) else { return 0; };
-    let message = invitation.message();
-    if message.len() > capacity { return 0; }
-    unsafe { message.as_ptr().copy_to_nonoverlapping(output, message.len()); }
-    message.len()
+unsafe extern "C" fn coconut_invitation_open(fd: RawFd) {
+    let one = "Open one invitation at a time.";
+    let preview = match fd {
+        -2 => Err(one),
+        ..0 => Err("Coconut couldn’t read the invitation. Open a local .ics file from Files."),
+        _ => {
+            let file = unsafe { File::from_raw_fd(fd) };
+            file.metadata().ok().filter(|info| info.is_file())
+                .and_then(|_| Invitation::read(file))
+                .ok_or("Open one new, non-repeating invitation up to 64 KB with a start and end in \
+                    UTC or an unambiguous named time zone. Updates and cancellations aren’t supported.")
+        }
+    };
+    if INBOX.0.try_send(preview).is_err() { INBOX.0.force_send(Err(one)).unwrap(); }
 }
 
 #[cfg(test)]
@@ -24,21 +110,51 @@ mod tests {
     use std::os::fd::IntoRawFd;
 
     #[test]
-    fn previews_from_an_open_file_and_respects_output_capacity() {
-        let mut buffer = [0; 2048];
-        for capacity in [8, buffer.len()] {
+    fn file_delivery_opens_a_review_only_and_rejects_unreadable_or_multiple_files() {
+        let open = || {
             let file = File::open("src/calendar/invitation/request.ics").unwrap();
-            let count = unsafe {
-                coconut_invitation_preview(file.into_raw_fd(), buffer.as_mut_ptr(), capacity)
-            };
-            if capacity == 8 {
-                assert_eq!(count, 0);
-                assert_eq!(buffer, [0; 2048]);
-            } else {
-                let preview = std::str::from_utf8(&buffer[..count]).unwrap();
-                assert!(preview.contains("Organizer (unverified)\norganizer@example.invalid"));
-                assert!(preview.contains("Jan 14, 2027 · 9:00 AM CST"));
+            unsafe { coconut_invitation_open(file.into_raw_fd()); }
+        };
+        open();
+        let preview = INBOX.1.try_recv().unwrap();
+        let details = Calendar::details(preview.as_ref().unwrap());
+        let text = details.iter().map(|item| match item {
+            Display::Data { label, body, actions, .. } => {
+                assert!(actions.is_empty());
+                format!("{label}\n{body}")
             }
+            Display::Text(text) => text.clone(),
+            _ => unreachable!(),
+        }).collect::<Vec<_>>().join("\n");
+        for value in [
+            "Coconut interoperability TEST — no meeting", "Jan 14, 2027 · 9:00 AM CST",
+            "Jan 14, 2027 · 9:30 AM CST", "America/Chicago",
+            "Organizer (unverified)\norganizer@example.invalid", "no RSVP is sent",
+        ] {
+            assert!(text.contains(value), "{value}");
+        }
+        for private in ["example-event-01", "100000001", "guest@", "Synthetic Coconut"] {
+            assert!(!text.contains(private));
+        }
+        let activity = Calendar::activity(Name::orange_me(), preview);
+        let Activity::View {
+            primary: Some(add), secondary: Some(Action::Cancel), instances: None, ..
+        } = activity else { panic!() };
+        assert_eq!(add.label(), "Add to Calendar");
+        drop(add);
+        open();
+        open();
+        let multiple = INBOX.1.try_recv().unwrap();
+        assert!(matches!(multiple, Err("Open one invitation at a time.")));
+        for fd in [-1, -2, File::open("src/calendar/invitation").unwrap().into_raw_fd()] {
+            unsafe { coconut_invitation_open(fd); }
+            let preview = INBOX.1.try_recv().unwrap();
+            assert!(preview.is_err());
+            let activity = Calendar::activity(Name::orange_me(), preview);
+            let Activity::View { primary: Some(close), secondary: None, .. } = activity else {
+                panic!()
+            };
+            assert_eq!(close.label(), "Close");
         }
     }
 }

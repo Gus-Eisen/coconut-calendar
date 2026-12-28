@@ -11,9 +11,7 @@ fn folded_request_preserves_identity_and_resolves_the_iana_zone() {
         assert_eq!(event.start.timezone(), Tz::America__Chicago);
         assert_eq!(event.start.to_utc().to_rfc3339(), "2027-01-14T15:00:00+00:00");
         assert_eq!(event.end.to_utc().to_rfc3339(), "2027-01-14T15:30:00+00:00");
-        let message = event.message();
-        assert!(message.contains("America/Chicago"));
-        assert!(!message.contains("100000001") && !message.contains("guest@"));
+        assert_eq!(event.timing().instants(), Some((event.start.to_utc(), event.end.to_utc())));
     }
 }
 

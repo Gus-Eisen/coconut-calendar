@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, TimeZone, Timelike};
+use chrono::{DateTime, NaiveDateTime, TimeZone};
 use chrono_tz::Tz;
 use std::{collections::HashMap, io::Read};
 
@@ -57,18 +57,8 @@ impl Invitation {
         }
     }
 
-    pub fn message(&self) -> String {
-        let format = if self.start.second() == 0 && self.end.second() == 0 {
-            "%b %-d, %Y · %-I:%M %p %Z"
-        } else {
-            "%b %-d, %Y · %-I:%M:%S %p %Z"
-        };
-        format!(
-            "{}\n\nOrganizer (unverified)\n{}\n\nStarts {}\nEnds {}\n{}",
-            self.summary, self.organizer, self.start.format(format), self.end.format(format),
-            self.start.timezone(),
-        )
-    }
+    pub fn start(&self) -> DateTime<Tz> { self.start }
+    pub fn end(&self) -> DateTime<Tz> { self.end }
 }
 
 #[derive(Default, PartialEq)]

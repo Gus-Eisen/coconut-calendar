@@ -912,6 +912,7 @@ dependencies = [
 name = "coconut-calendar"
 version = "0.1.5"
 dependencies = [
+ "async-channel",
  "chk",
  "chrono",
  "chrono-tz",
@@ -921,6 +922,8 @@ dependencies = [
  "pelican-chk",
  "pelican_ui",
  "postcard",
+ "prism2",
+ "ptsd2",
  "ramp2",
  "serde",
 ]
