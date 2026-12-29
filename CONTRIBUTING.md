@@ -43,6 +43,9 @@ build working. Report any blocker and include the revision and error.
   [RAMP Style Guide](https://github.com/ramp-stack/ramp/blob/01c194a64b3c025e40888dca0dd96b6247528439/STYLE_GUIDE.md)
   (the matching `../ramp/STYLE_GUIDE.md` is available after bootstrap). Follow the style guide's
   formatting conventions; do not run rustfmt over unrelated code.
+- Record architectural alternatives, experiment results and decisions in the
+  [Architecture Record](COCONUT-AR.md). Update the spec with the chosen design only after it
+  is proven and accepted; keep unsuccessful and superseded approaches in the AR.
 - Coconut makes a project-specific exception to the style guide for small, deterministic
   regression tests of application logic. Keep useful tests in the project; do not change the
   upstream style guide or apply the exception to other RAMP repositories.

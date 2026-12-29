@@ -67,6 +67,7 @@ and release process. Bug reports and feature requests are welcome through
 ## Design and implementation
 
 - [Coconut application specification](COCONUT-SPEC.md)
+- [Coconut Architecture Record (AR)](COCONUT-AR.md): design alternatives, experiments and decision history.
 - [Design mockups](design/v1/all-screens.png) and [design changelog](design/CHANGELOG.md)
 
 ## License
