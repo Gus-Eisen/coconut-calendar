@@ -1,4 +1,4 @@
-use chk::{Action, Activity, Context, Display, ListItem, Outcome};
+use chk::{Action, Activity, Context, Display, ListItem, Outcome, WatchInstances};
 use chrono::Utc;
 
 use crate::{Agenda, MeetingRequest, Response, Settings, Timing};
@@ -20,8 +20,8 @@ impl InvitesScreen {
     pub fn root(ctx: &Context) -> Activity {
         let air = ctx.air();
         let mut sources = MonthScreen::sources(&air);
-        sources.push((air.instances::<MeetingRequest>().boxed(), None));
-        Activity::view(None, None, None, Some(sources), |ctx: &Context| {
+        sources.push(air.instances::<MeetingRequest>().watch_all());
+        Activity::view(None, None, Some(sources), |ctx: &Context| {
             let air = ctx.air();
             let settings = Settings::open(&air);
             let agenda = Agenda::new(&air, &settings);
@@ -77,7 +77,7 @@ impl InvitesScreen {
                      Events people invite you to, and meeting requests, show up here.",
                 ));
             }
-            ("Invites".to_string(), lists)
+            ("Invites".to_string(), None, lists)
         })
     }
 }

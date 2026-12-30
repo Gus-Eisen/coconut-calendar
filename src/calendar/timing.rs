@@ -1,4 +1,4 @@
-use chk::{Get, Value};
+use chk::{Get, Item, Value};
 use chrono::offset::LocalResult;
 use chrono::{
     DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone,
@@ -69,7 +69,7 @@ impl Timing {
     /// choose its date and times (`from_start`). A step's answer isn't checked again when an
     /// earlier one changes, so this makes the steps' checks again: `None` if any fails.
     pub fn from_values(values: &[Value], time_zone: Tz) -> Option<Timing> {
-        let [Value::String(day), rest @ ..] = values else { unreachable!() };
+        let [Value::Text(day), rest @ ..] = values else { unreachable!() };
         Self::from_start(Event::date(day)?, rest, time_zone)
     }
 
@@ -83,18 +83,18 @@ impl Timing {
             Event::date_from(input, day).filter(|end| (*end - day).num_days() <= 28)
         };
         let timing = match values {
-            [Value::String(last_day)] => {
+            [Value::Text(last_day)] => {
                 Timing::AllDay { first_day: day, last_day: end_date(last_day)? }
             }
             [Value::Choice(start), Value::Choice(end)] => {
                 let (start, end) = (TimeList::time(*start), TimeList::time(*end));
                 Timing::from_times(day, start, end, time_zone)?
             }
-            [Value::String(start), Value::String(end)] => {
+            [Value::Text(start), Value::Text(end)] => {
                 let start = time(start, None, false)?;
                 Timing::from_times(day, start, time(end, Some(start), false)?, time_zone)?
             }
-            [Value::String(start), Value::String(end_day), Value::String(end)] => {
+            [Value::Text(start), Value::Text(end_day), Value::Text(end)] => {
                 let start = time(start, None, false)?;
                 let end_day = end_date(end_day)?;
                 let end = end_day.and_time(time(end, Some(start), end_day > day)?);
@@ -226,7 +226,7 @@ impl DateScope {
                 1 => ("Tomorrow".to_string(), full(date)),
                 _ => (date.format("%a %-d %b %Y").to_string(), String::new()),
             }).collect();
-        Some(Get::Choice { label: "Date".into(), options, initial: 0 })
+        Some(Get::Choice { label: "Date".into(), options })
     }
 
     /// Splits a form's timing steps into the start date and the steps after it: a Day view has
@@ -265,7 +265,7 @@ impl TimeList {
 
     /// The chronological list and its preselection are independent. The form validates both
     /// choices together in `Timing::from_start`.
-    pub fn step(self) -> Get {
+    pub fn step(self) -> Item {
         let (label, subtitle, initial) = match self {
             TimeList::Start => ("Start Time", "Start time", 9 * 4),
             TimeList::End(start) => ("End Time", "End time", (start + 2) % 96),
@@ -274,7 +274,7 @@ impl TimeList {
             let subtitle = if index == 0 || index == initial { subtitle } else { "" };
             (Timing::format_time(Self::time(index)), subtitle.into())
         }).collect();
-        Get::Choice { label: label.into(), options, initial }
+        Item::Edit(Get::Choice { label: label.into(), options }, Value::Choice(initial))
     }
 }
 
@@ -286,7 +286,8 @@ mod tests {
     fn time_list_is_chronological_with_independent_defaults() {
         let defaults = [(TimeList::Start, 36), (TimeList::End(36), 38), (TimeList::End(95), 1)];
         for (list, expected) in defaults {
-            let Get::Choice { options, initial, .. } = list.step() else { unreachable!() };
+            let Item::Edit(Get::Choice { options, .. }, Value::Choice(initial)) = list.step()
+                else { unreachable!() };
             assert_eq!(initial, expected);
             assert_eq!(options.len(), 96);
             for (index, (label, _)) in options.iter().enumerate() {

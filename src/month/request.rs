@@ -1,5 +1,5 @@
 use chk::{Action, Activity, Context, Display, Get, ListItem, Outcome, Value};
-use chk::air::{Instance, Name};
+use chk::air::{Instance, Name, WatchInstances};
 use chrono::Utc;
 use chrono_tz::Tz;
 
@@ -26,7 +26,7 @@ impl RequestScreen {
         let zone = Timing::device_zone();
         let times = Rc::new(RefCell::new(FormTimes::default()));
         let title = |value: &Value| match value {
-            Value::String(title) if title.trim().chars().count() > 100 => {
+            Value::Text(title) if title.trim().chars().count() > 100 => {
                 Err("Must be 100 characters or fewer.".to_string())
             }
             _ => Ok(()),
@@ -38,7 +38,7 @@ impl RequestScreen {
             FormTimes::end_time_step(times, zone),
         ];
         Activity::collect("Propose a Meeting", gets, None, move |ctx: &Context, values: &[Value]| {
-            let [Value::String(title), timing @ ..] = values else { unreachable!() };
+            let [Value::Text(title), timing @ ..] = values else { unreachable!() };
             let (title, timing) = Event::optional(title).zip(Timing::from_values(timing, zone))
                 .ok_or_else(|| "Go back and check the title, date and times.".to_string())?;
             let free = move |ctx: &Context| {
@@ -127,9 +127,9 @@ impl RequestScreen {
             Ok(Outcome::Back(1))
         });
         let mut sources = MonthScreen::sources(&air);
-        sources.push((air.instances::<MeetingRequest>().boxed(), None));
+        sources.push(air.instances::<MeetingRequest>().watch_all());
         let (accept, decline) = (waiting.then_some(accept), waiting.then_some(decline));
-        Activity::view(accept, decline, None, Some(sources), move |ctx: &Context| {
+        Activity::view(accept, decline, Some(sources), move |ctx: &Context| {
             let air = ctx.air();
             let (me, now, settings) = (air.me(), Utc::now(), Settings::open(&air));
             let state = request.pending().clone();
@@ -142,7 +142,7 @@ impl RequestScreen {
             // An invalid request has a timing `ChangeTime::rows` can't show.
             if !state.is_valid() || (answered.is_none() && !shown) {
                 let gone = Display::text("This request is no longer available.");
-                return ("Meeting Request".to_string(), vec![gone]);
+                return ("Meeting Request".to_string(), None, vec![gone]);
             }
             let name = PeopleScreen::person(ctx, &settings, state.requester()).1;
             let rows = [("Title", state.title().to_string())].into_iter()
@@ -156,7 +156,7 @@ impl RequestScreen {
                 clash.then(|| Display::text("You already have something at this time.")),
                 answered.map(Display::text),
             ];
-            ("Meeting Request".to_string(), displays.into_iter().flatten().collect())
+            ("Meeting Request".to_string(), None, displays.into_iter().flatten().collect())
         })
     }
 

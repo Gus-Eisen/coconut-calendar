@@ -1,4 +1,4 @@
-use chk::{Action, ActionFn, Activity, Context, Display, Get, Item, Outcome, Tone, Value, Visual};
+use chk::{Action, Activity, Context, Display, Get, Item, Outcome, Tone, Utility, Value, Visual};
 use chk::air::Instance;
 use chrono::NaiveDate;
 use chrono_tz::Tz;
@@ -15,6 +15,8 @@ use super::attendees::AttendeesScreen;
 use super::proposal::ProposalScreen;
 use super::schedule::{ChangeRepeat, ChangeTime};
 
+pub type ActionFn = chk::ContextFn<Result<Outcome, String>>;
+
 /// What an edit applies to: the whole series, one occurrence by its original date, or that
 /// occurrence and every later one ("This and following").
 #[derive(Clone, Copy)]
@@ -30,20 +32,10 @@ impl EventScreen {
     /// Rebuilds after every change to the event, so it always shows the latest values. `date`
     /// is the original date of the tapped occurrence, and the page shows that occurrence's own
     /// values. If an edit to the series means there's no longer an occurrence on `date`, it
-    /// shows the first one. Only the buttons this user's role on the event allows show. chk
-    /// fixes the header's buttons when the page opens, so its edit icon shows by the role then
-    /// and checks it again when tapped; the table's Edit details follows the latest.
+    /// shows the first one. Both edit actions follow the current role and recheck it on tap.
     pub fn activity(ctx: &Context, record: Instance<EventRecord>, date: NaiveDate) -> Activity {
-        let air = ctx.air();
-        let me = air.me();
-        let editable = record.pending().event()
-            .is_some_and(|series| series.allows(me, &Self::details()));
-        let edit = editable.then(|| {
-            let record = record.clone();
-            let edit = Action::run("Edit details", move |ctx: &Context| Self::edit(ctx, &record, date));
-            ("edit", edit, false)
-        });
-        Activity::view(None, None, edit, Some(MonthScreen::sources(&air)), move |ctx: &Context| {
+        let sources = MonthScreen::sources(&ctx.air());
+        Activity::view(None, None, Some(sources), move |ctx: &Context| {
             let (series, replaced) = {
                 let state = record.pending();
                 (state.event().cloned(), state.replaced())
@@ -66,6 +58,11 @@ impl EventScreen {
             let event = series.effective(date).unwrap_or_else(|| series.clone());
             let changed = series.changes(date).is_some();
             let (me, settings) = (ctx.air().me(), Settings::open(&ctx.air()));
+            let edit = series.allows(me, &Self::details()).then(|| {
+                let record = record.clone();
+                let action = Action::run("Edit details", move |ctx| Self::edit(ctx, &record, date));
+                ("edit".into(), action, false)
+            });
             let actions = Self::actions(ctx, &record, date, &series);
             // An invitee sees who invited them (the Owner) and their own answer: for this
             // occurrence if they gave one, else for the whole event.
@@ -99,7 +96,7 @@ impl EventScreen {
             }.map(Display::text);
             let proposals = ProposalScreen::list(ctx, &record, &settings, &series, date);
             let displays = [changed_line, invited_line, Some(table), series_line, proposals];
-            (event.title().to_string(), displays.into_iter().flatten().collect())
+            (event.title().to_string(), edit, displays.into_iter().flatten().collect())
         })
     }
 
@@ -130,16 +127,16 @@ impl EventScreen {
     /// A review page: `displays`, and Continue, which runs `run`. Its outcome says where to go.
     pub fn review(title: &str, displays: Vec<Display>, run: impl Fn(&Context) -> Result<Outcome, String> + 'static) -> Activity {
         let title = title.to_string();
-        Activity::view(Some(Action::run("Continue", run)), None, None, None, move |_ctx: &Context| {
-            (title.clone(), displays.clone())
+        Activity::view(Some(Action::run("Continue", run)), None, None, move |_ctx: &Context| {
+            (title.clone(), None, displays.clone())
         })
     }
 
     /// A page that asks first: `action` does it, and Cancel closes only this page.
     pub fn confirm(title: &str, displays: Vec<Display>, action: Action) -> Activity {
         let title = title.to_string();
-        Activity::view(Some(action), Some(Action::Cancel), None, None, move |_ctx: &Context| {
-            (title.clone(), displays.clone())
+        Activity::view(Some(action), Some(Action::Cancel), None, move |_ctx: &Context| {
+            (title.clone(), None, displays.clone())
         })
     }
 
@@ -157,7 +154,7 @@ impl EventScreen {
     /// Link: empty, or a web link (`Event::web_link`).
     pub fn link(solutions: Vec<Action>) -> Get {
         let validate = |value: &Value| match value {
-            Value::String(link) => Event::web_link(link).map(|_| ()).map_err(str::to_string),
+            Value::Text(link) => Event::web_link(link).map(|_| ()).map_err(str::to_string),
             _ => Ok(()),
         };
         Get::string("Link", false, solutions, Some(Rc::new(validate)))
@@ -359,8 +356,8 @@ impl EventScreen {
     }
 
     /// The page once there's nothing left to show.
-    fn gone(message: &str) -> (String, Vec<Display>) {
-        ("Event".to_string(), vec![Display::text(message)])
+    fn gone(message: &str) -> (String, Option<Utility>, Vec<Display>) {
+        ("Event".to_string(), None, vec![Display::text(message)])
     }
 
     /// On a repeating event, the "Which Events?" step (`which`), with This and following events
@@ -371,7 +368,7 @@ impl EventScreen {
     ) -> Action {
         match series.recurrence() {
             Some(_) => Action::open(label, icon, Self::which(date, this, following, whole)),
-            None => Action::Run { label: label.to_string(), run: whole },
+            None => Action::run_with_icon(label, icon, move |ctx| whole(ctx)),
         }
     }
 
@@ -522,18 +519,18 @@ impl EventScreen {
             event.title(), event.location().unwrap_or(""), event.info().unwrap_or(""),
             event.link().unwrap_or(""),
         ]
-            .map(|value| Value::String(value.to_string()));
+            .map(|value| Value::Text(value.to_string()));
         let items = move |_ctx: &Context| {
             let gets = [
                 Get::string("Title", true, vec![], None), Get::string("Location", false, vec![], None),
                 Get::string("Info", false, vec![], None), Self::link(vec![]),
             ];
-            gets.into_iter().zip(values.clone()).map(|(get, value)| Item::Edit(get, value)).collect()
+            (None, gets.into_iter().zip(values.clone()).map(|(get, value)| Item::Edit(get, value)).collect())
         };
-        Activity::view_and_edit_then("Edit Event", None, None, items, move |ctx: &Context, values: &[Value]| {
+        Activity::view_and_edit_then("Edit Event", None, items, move |ctx: &Context, values: &[Value]| {
             let [
-                Value::String(title), Value::String(location), Value::String(info),
-                Value::String(link),
+                Value::Text(title), Value::Text(location), Value::Text(info),
+                Value::Text(link),
             ] = values else { unreachable!() };
             let title = Event::optional(title).ok_or_else(|| "Title can't be blank.".to_string())?;
             let link = Event::web_link(link).map_err(str::to_string)?;
@@ -557,8 +554,8 @@ impl EventScreen {
         if !event.private() && !event.may_be_private() {
             let message = "Only Owners see private events in a shared calendar. \
                            Remove people who get your calendar from this event first.";
-            return Activity::view(None, None, None, None, move |_ctx: &Context| {
-                ("Privacy".to_string(), vec![Display::text(message)])
+            return Activity::view(None, None, None, move |_ctx: &Context| {
+                ("Privacy".to_string(), None, vec![Display::text(message)])
             });
         }
         let current = usize::from(event.private());

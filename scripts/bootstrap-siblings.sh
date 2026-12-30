@@ -20,13 +20,13 @@ trap 'rm -rf "$tmp"' EXIT
 pins='
 air_live    https://github.com/EllaCouch20/air_live.git   master          1952ab9bf52c4d5809b14a87d3193929100161c4
 air_server  https://github.com/ramp-stack/air_server.git  stack-refactor  19672f607c3788d868947fb929edba1d199f65a1
-chk         https://github.com/ramp-stack/chk.git         master          5b3eaca45ec5f5056fc0e306d36e57981f703100
-maverick_os https://github.com/ramp-stack/maverick_os.git stack-refactor  f407450dbeba6072f34306e5e7e862df60313df4
+chk         https://github.com/ramp-stack/chk.git         master          dfb8b507f26e7a90e364f1f018eca435cbfd04d4
+maverick_os https://github.com/ramp-stack/maverick_os.git stack-refactor  3bd76ef4386492ac73dee8864e2f4eaac3c2eb08
 moderation  https://github.com/ramp-stack/moderation.git  master          a5c037703d42ad6f26d865854a20ab8447c235ce
-pelican-chk https://github.com/ramp-stack/pelican-chk.git master          286d166b13e320624ad9f6b52c860976acde5523
-pelican_ui  https://github.com/ramp-stack/pelican_ui.git  master          6212e3f6e6dc886d01e0fa1eda3ba7681708f315
+pelican-chk https://github.com/ramp-stack/pelican-chk.git master          009b628af241e66b7ba8aa2936502cd83fd7b82c
+pelican_ui  https://github.com/ramp-stack/pelican_ui.git  master          1cbff9be96283b8e3d21a30e10122a7d24e32292
 prism       https://github.com/ramp-stack/prism.git       stack-refactor  1b328f22377f94da096abb3bdbc088745b67e155
-ptsd        https://github.com/ramp-stack/ptsd.git        master          f43c34c84b35b61dd083e229bb07775eb1dd2c6e
+ptsd        https://github.com/ramp-stack/ptsd.git        master          c57da7ade2a508c5a67ed92ad38f2e32d18db539
 ramp        https://github.com/ramp-stack/ramp.git        stack-refactor  01c194a64b3c025e40888dca0dd96b6247528439
 wgpu_prism  https://github.com/ramp-stack/wgpu_prism.git  stack-refactor  58cb847d063b35d3ad5591dd94f5a9e2bea65bd1
 '

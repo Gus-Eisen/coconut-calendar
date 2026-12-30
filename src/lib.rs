@@ -12,6 +12,7 @@ pelican_chk::run!(CoconutCalendar);
 #[cfg(any(target_os = "ios", all(test, unix)))]
 ramp::run!(CoconutCalendar);
 
+#[derive(Default)]
 pub struct CoconutCalendar;
 
 impl App for CoconutCalendar {
@@ -19,7 +20,7 @@ impl App for CoconutCalendar {
 
     fn appearance() -> Appearance { Appearance::Dark(Color::from_hex("#eb343a", 255)) }
 
-    fn roots(ctx: &Context) -> Vec<Root> {
+    fn roots(&self, ctx: &Context) -> Vec<Root> {
         vec![
             Root::general("Home", "home", false, MonthScreen::root(ctx)),
             Root::general("Invites", "messages", false, InvitesScreen::root(ctx)),

@@ -92,8 +92,8 @@ impl ProposalScreen {
         let answering = answering(&record);
         let agree = answering.then(|| answer("Agree", true));
         let decline = answering.then(|| answer("Decline", false));
-        Activity::view(agree, decline, None, Some(MonthScreen::sources(&air)), move |ctx: &Context| {
-            let gone = |message: &str| ("Proposal Review".to_string(), vec![Display::text(message)]);
+        Activity::view(agree, decline, Some(MonthScreen::sources(&air)), move |ctx: &Context| {
+            let gone = |message: &str| ("Proposal Review".to_string(), None, vec![Display::text(message)]);
             let series = {
                 let state = record.pending();
                 state.event().filter(|_| !state.replaced()).cloned()
@@ -143,7 +143,7 @@ impl ProposalScreen {
                 Some(Display::table("Answers", answers, vec![])),
                 status.map(Display::text),
             ];
-            ("Proposal Review".to_string(), displays.into_iter().flatten().collect())
+            ("Proposal Review".to_string(), None, displays.into_iter().flatten().collect())
         })
     }
 
