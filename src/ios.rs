@@ -1,5 +1,5 @@
 use async_channel::{Receiver, Sender};
-use chk::{Action, Activity, App, Display, Name};
+use chk::{Action, Activity, App, Display, Name, Utility};
 use chrono::Timelike;
 use pelican_chk::{ActivityView, Application, Color, Theme};
 use pelican_ui::theme::Button;
@@ -57,12 +57,12 @@ impl Calendar {
             Ok(invitation) => invitation,
             Err(message) => {
                 let close = Action::run("Close", |_| Ok(chk::Outcome::Back(1)));
-                return Activity::view(Some(close), None, None, None, move |_| {
-                    ("Invitation".into(), vec![Display::text(message)])
+                return Activity::view(Some(close), None, None, move |_| {
+                    ("Invitation".into(), None, vec![Display::text(message)])
                 });
             }
         };
-        let content = Self::details(&invitation);
+        let review = Self::review(&invitation);
         let add = Action::run("Add to Calendar", move |ctx| {
             let air = ctx.air();
             if air.me() != owner {
@@ -71,19 +71,17 @@ impl Calendar {
             EventRecord::import(&air, &invitation)?;
             Ok(EventScreen::done("Invitation", "Private event added. No RSVP was sent."))
         });
-        Activity::view(Some(add), None, Some(("close", Action::Cancel, false)), None, move |_| {
-            ("Invitation".into(), content.clone())
-        })
+        Activity::view(Some(add), None, None, move |_| review.clone())
     }
 
-    fn details(invitation: &Invitation) -> Vec<Display> {
+    fn review(invitation: &Invitation) -> (String, Option<Utility>, Vec<Display>) {
         let (start, end) = (invitation.start(), invitation.end());
         let format = if start.second() == 0 && end.second() == 0 {
             "%b %-d, %Y · %-I:%M %p %Z"
         } else {
             "%b %-d, %Y · %-I:%M:%S %p %Z"
         };
-        vec![
+        let details = vec![
             Display::data("Unverified event", invitation.title(), vec![]),
             Display::data("When", format!(
                 "Starts {}\nEnds {}\n{}", start.format(format), end.format(format), start.timezone(),
@@ -91,7 +89,8 @@ impl Calendar {
             Display::data("Organizer (unverified)", invitation.organizer(), vec![]),
             Display::text("Adds a private copy. No guests are invited and no RSVP is sent."),
             Display::text("If you share availability, this time will appear as busy."),
-        ]
+        ];
+        ("Invitation".into(), Some(("close".into(), Action::Cancel, false)), details)
     }
 }
 
@@ -127,7 +126,9 @@ mod tests {
         };
         open();
         let preview = INBOX.1.try_recv().unwrap();
-        let details = Calendar::details(preview.as_ref().unwrap());
+        let (_, utility, details) = Calendar::review(preview.as_ref().unwrap());
+        let Some((icon, Action::Cancel, false)) = utility else { panic!() };
+        assert_eq!(icon, "close");
         let text = details.iter().map(|item| match item {
             Display::Data { label, body, actions, .. } => {
                 assert!(actions.is_empty());
@@ -148,10 +149,8 @@ mod tests {
         }
         let activity = Calendar::activity(Name::orange_me(), preview);
         let Activity::View {
-            primary: Some(add), secondary: None, utility: Some((icon, Action::Cancel, false)),
-            instances: None, ..
+            primary: Some(add), secondary: None, instances: None, ..
         } = activity else { panic!() };
-        assert_eq!(icon, "close");
         assert_eq!(add.label(), "Add to Calendar");
         drop(add);
         open();

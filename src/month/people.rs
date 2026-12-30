@@ -1,5 +1,5 @@
 use chk::{Action, Activity, Context, Display, Get, Item, ListItem, Outcome, Tone, Value, Visual};
-use chk::air::{Id, Instance, Name};
+use chk::air::{Id, Instance, Name, WatchInstances};
 use chk::profile::{Block, Profile, ProfileAction, ProfileVisibility, PublicProfile};
 
 use std::collections::BTreeSet;
@@ -24,8 +24,8 @@ impl PeopleScreen {
     pub fn root(ctx: &Context) -> Activity {
         let add = Action::run("Add Person", |ctx: &Context| Ok(Outcome::Open(Self::add(ctx))));
         let qr_code = Action::run("My AirName", |ctx: &Context| Ok(Outcome::Open(Self::qr_code(ctx))));
-        let (sources, utility) = (MonthScreen::sources(&ctx.air()), ("qr_code", qr_code, false));
-        Activity::view(Some(add), None, Some(utility), Some(sources), |ctx: &Context| {
+        let sources = MonthScreen::sources(&ctx.air());
+        Activity::view(Some(add), None, Some(sources), move |ctx: &Context| {
             let air = ctx.air();
             let (me, settings) = (air.me(), Settings::open(&air));
             let defaults = settings.pending().defaults().clone();
@@ -89,7 +89,7 @@ impl PeopleScreen {
                 lists.push(Display::data_list("Shared with me", "", shared, vec![]));
             }
             lists.extend(hidden);
-            ("People".to_string(), lists)
+            ("People".to_string(), Some(("qr_code".into(), qr_code.clone(), false)), lists)
         })
     }
 
@@ -160,10 +160,10 @@ impl PeopleScreen {
     /// One person's page: their default role, what it sees, what it can do and their AIR name.
     /// If they're removed while it's open, it says so.
     fn detail(ctx: &Context, name: Name) -> Activity {
-        Activity::view(None, None, None, Some(MonthScreen::sources(&ctx.air())), move |ctx: &Context| {
+        Activity::view(None, None, Some(MonthScreen::sources(&ctx.air())), move |ctx: &Context| {
             let settings = Settings::open(&ctx.air());
             let Some(role) = settings.pending().defaults().get(&name).copied() else {
-                return ("Person".to_string(), vec![Display::text("They're no longer in People.")]);
+                return ("Person".to_string(), None, vec![Display::text("They're no longer in People.")]);
             };
             let (profile, username) = Self::person(ctx, &settings, name);
             let rows = vec![
@@ -184,7 +184,7 @@ impl PeopleScreen {
                 Self::avatar(profile.as_ref()), EventScreen::table("Access", rows, actions),
                 Self::air_name(name, None), Display::text(Self::sharing(role)),
             ];
-            (username, displays)
+            (username, None, displays)
         })
     }
 
@@ -192,7 +192,7 @@ impl PeopleScreen {
     /// so Rename changes the profile (`rename_me`). Their AIR name gets Display QR Code too, for
     /// others to add them.
     fn me(ctx: &Context) -> Activity {
-        Activity::view(None, None, None, Some(MonthScreen::sources(&ctx.air())), |ctx: &Context| {
+        Activity::view(None, None, Some(MonthScreen::sources(&ctx.air())), |ctx: &Context| {
             let me = Profile::me(ctx);
             let rows = vec![
                 ("Your role", Role::Owner.label().to_string()),
@@ -204,7 +204,7 @@ impl PeopleScreen {
                 Self::air_name(me.name, Some(Self::qr_code(ctx))),
                 Display::text("Give your AirName to someone so they can add you on Coconut."),
             ];
-            (me.username, displays)
+            (me.username, None, displays)
         })
     }
 
@@ -221,8 +221,8 @@ impl PeopleScreen {
             })
         });
         let mut sources = MonthScreen::sources(&air);
-        sources.push((air.instances::<MeetingRequest>().boxed(), None));
-        Activity::view(propose, None, None, Some(sources), move |ctx: &Context| {
+        sources.push(air.instances::<MeetingRequest>().watch_all());
+        Activity::view(propose, None, Some(sources), move |ctx: &Context| {
             let settings = Settings::open(&ctx.air());
             let (profile, username) = Self::person(ctx, &settings, owner);
             let shown = settings.pending().calendar_shown(owner);
@@ -260,7 +260,7 @@ impl PeopleScreen {
                 Some(Display::list(vec![view], None)), sent,
                 Some(Self::air_name(owner, None)), Some(Display::text(instructions)),
             ];
-            (username, displays.into_iter().flatten().collect())
+            (username, None, displays.into_iter().flatten().collect())
         })
     }
 
@@ -288,7 +288,7 @@ impl PeopleScreen {
     /// time if it's still held here (else a short form of its id), and the people they blocked,
     /// each with Unhide or Unblock. It lists only what's still hidden.
     fn hidden(ctx: &Context) -> Activity {
-        Activity::view(None, None, None, Some(MonthScreen::sources(&ctx.air())), |ctx: &Context| {
+        Activity::view(None, None, Some(MonthScreen::sources(&ctx.air())), |ctx: &Context| {
             let air = ctx.air();
             let settings = Settings::open(&air);
             let (events, senders) = {
@@ -322,7 +322,7 @@ impl PeopleScreen {
             }).collect::<Vec<_>>();
             let mut displays = [events, senders].into_iter().flatten().collect::<Vec<_>>();
             if displays.is_empty() { displays.push(Display::text("Nothing is hidden or blocked.")); }
-            ("Hidden & blocked".to_string(), displays)
+            ("Hidden & blocked".to_string(), None, displays)
         })
     }
 
@@ -341,8 +341,8 @@ impl PeopleScreen {
     /// People header and this user's own page both open it.
     fn qr_code(ctx: &Context) -> Activity {
         let me = ctx.air().me().to_string();
-        Activity::view(None, None, None, None, move |_ctx: &Context| {
-            ("My AirName".to_string(), vec![Display::qr_code(me.clone(), "Scan to add me on Coconut.")])
+        Activity::view(None, None, None, move |_ctx: &Context| {
+            ("My AirName".to_string(), None, vec![Display::qr_code(me.clone(), "Scan to add me on Coconut.")])
         })
     }
 
@@ -417,7 +417,7 @@ impl PeopleScreen {
             |_ctx: &Context, _values: &[Value]| Ok(Outcome::None),
         );
         let validate = move |value: &Value| match value {
-            Value::String(input) => match input.trim().parse::<Name>() {
+            Value::Text(input) => match input.trim().parse::<Name>() {
                 Ok(name) if members.contains(&name) => Err(already.to_string()),
                 Ok(_) => Ok(()),
                 Err(_) => Err("Enter a valid AIR name.".to_string()),
@@ -427,7 +427,7 @@ impl PeopleScreen {
         let solutions = vec![Action::Paste, Action::open("Scan QR code", "scan", scan)];
         let name = Get::string("AIR name", true, solutions, Some(Rc::new(validate)));
         Activity::collect("New contact", vec![name], None, |ctx: &Context, values: &[Value]| {
-            let [Value::String(input)] = values else { unreachable!() };
+            let [Value::Text(input)] = values else { unreachable!() };
             let name = input.trim().parse::<Name>().map_err(|_| "Enter a valid AIR name.".to_string())?;
             let name = Profile::validate_contact(ctx, name)?;
             let air = ctx.air();
@@ -483,10 +483,10 @@ impl PeopleScreen {
         let current = current.to_string();
         let preset = current.clone();
         let items = move |_ctx: &Context| {
-            vec![Item::Edit(Get::string("Name", false, vec![], None), Value::String(preset.clone()))]
+            (None, vec![Item::Edit(Get::string("Name", false, vec![], None), Value::Text(preset.clone()))])
         };
-        Activity::view_and_edit_then("Rename", None, None, items, move |ctx: &Context, values: &[Value]| {
-            let [Value::String(nickname)] = values else { unreachable!() };
+        Activity::view_and_edit_then("Rename", None, items, move |ctx: &Context, values: &[Value]| {
+            let [Value::Text(nickname)] = values else { unreachable!() };
             let (nickname, mut settings) = (nickname.trim(), Settings::open(&ctx.air()));
             if nickname != current && settings.pending().defaults().contains_key(&name) {
                 settings.send(match nickname == original {
@@ -506,10 +506,10 @@ impl PeopleScreen {
         let current = current.to_string();
         let preset = current.clone();
         let items = move |_ctx: &Context| {
-            vec![Item::Edit(Get::string("Name", true, vec![], None), Value::String(preset.clone()))]
+            (None, vec![Item::Edit(Get::string("Name", true, vec![], None), Value::Text(preset.clone()))])
         };
-        Activity::view_and_edit_then("Rename", None, None, items, move |ctx: &Context, values: &[Value]| {
-            let [Value::String(username)] = values else { unreachable!() };
+        Activity::view_and_edit_then("Rename", None, items, move |ctx: &Context, values: &[Value]| {
+            let [Value::Text(username)] = values else { unreachable!() };
             let username = username.trim();
             if username.is_empty() { return Err("Name cannot be empty.".into()); }
             if username != current {

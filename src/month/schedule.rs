@@ -1,4 +1,4 @@
-use chk::{Activity, Context, Display, Get, Outcome, Value};
+use chk::{Activity, Context, Display, Get, Item, Outcome, Value};
 use chk::air::Instance;
 use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use chrono_tz::Tz;
@@ -252,7 +252,7 @@ impl FormTimes {
     pub fn repeat_steps() -> Vec<Get> {
         let options = Repeat::options().into_iter().map(Repeat::label).collect();
         let count = |value: &Value| match value {
-            Value::String(input) if input.trim().parse::<u16>().is_ok_and(|count| count <= 999) => {
+            Value::Text(input) if input.trim().parse::<u16>().is_ok_and(|count| count <= 999) => {
                 Ok(())
             }
             _ => Err("Must be 1 to 999, or blank for no end.".to_string()),
@@ -318,7 +318,7 @@ impl FormTimes {
     /// without an error; otherwise `check`'s error shows inline.
     fn step(label: &str, check: impl Fn(&str) -> Result<(), &'static str> + 'static) -> Get {
         let validate = move |value: &Value| match value {
-            Value::String(input) => check(input).map_err(str::to_string),
+            Value::Text(input) => check(input).map_err(str::to_string),
             _ => Ok(()),
         };
         Get::string(label, true, vec![], Some(Rc::new(validate)))
@@ -360,16 +360,16 @@ impl ProposalForm {
             .collect();
         if dates.is_empty() {
             let text = Display::text("The repeat has ended, so there's no date to propose.");
-            return Activity::view(None, None, None, None, move |_ctx: &Context| {
-                ("Propose Time".to_string(), vec![text.clone()])
+            return Activity::view(None, None, None, move |_ctx: &Context| {
+                ("Propose Time".to_string(), None, vec![text.clone()])
             });
         }
         let first = Self::initial(&dates, &self.current.start_date());
         let timed = matches!(self.current, Timing::Timed { .. });
         let label = if timed { "Start Date" } else { "First Day" };
-        let gets = vec![Self::date_step(label, &dates, first)];
+        let items = vec![Self::date_step(label, &dates, first)];
         let form = self.clone();
-        Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+        Activity::form(vec![("Propose Time".into(), items)], "Continue", move |_, values| {
             let day = Self::pick(&dates, &values[0])?;
             Ok(Outcome::Next(if timed { form.end_date(day) } else { form.last_day(day) }))
         })
@@ -379,8 +379,8 @@ impl ProposalForm {
     /// length in days. Not capped by the start window or the repeat's Until.
     fn last_day(&self, first: NaiveDate) -> Activity {
         let (dates, initial) = self.last_dates(first);
-        let (form, gets) = (self.clone(), vec![Self::date_step("Last Day", &dates, initial)]);
-        Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+        let (form, items) = (self.clone(), vec![Self::date_step("Last Day", &dates, initial)]);
+        Activity::form(vec![("Propose Time".into(), items)], "Continue", move |_, values| {
             let last_day = Self::pick(&dates, &values[0])?;
             form.finish(Timing::AllDay { first_day: first, last_day })
         })
@@ -389,8 +389,8 @@ impl ProposalForm {
     /// End Date of a timed proposal: the start day through 28 days later.
     fn end_date(&self, start_day: NaiveDate) -> Activity {
         let (dates, initial) = self.last_dates(start_day);
-        let (form, gets) = (self.clone(), vec![Self::date_step("End Date", &dates, initial)]);
-        Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+        let (form, items) = (self.clone(), vec![Self::date_step("End Date", &dates, initial)]);
+        Activity::form(vec![("Propose Time".into(), items)], "Continue", move |_, values| {
             let end_day = Self::pick(&dates, &values[0])?;
             Ok(Outcome::Next(form.start_time(start_day, end_day)?))
         })
@@ -411,8 +411,8 @@ impl ProposalForm {
         let nearest = starts.iter().min_by_key(|time| (**time - original.time()).num_seconds().abs());
         let default = nearest.ok_or("No valid start time on these dates. Choose other dates.")?;
         let initial = Self::initial(&starts, default);
-        let (form, gets) = (self.clone(), vec![Self::time_step("Start Time", &starts, initial)]);
-        Ok(Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+        let (form, items) = (self.clone(), vec![Self::time_step("Start Time", &starts, initial)]);
+        Ok(Activity::form(vec![("Propose Time".into(), items)], "Continue", move |_, values| {
             let time = Self::pick(&starts, &values[0])?;
             Ok(Outcome::Next(form.end_time(start_day.and_time(time), end_day)?))
         }))
@@ -429,8 +429,8 @@ impl ProposalForm {
         });
         let default = default.ok_or("No valid end time on this date. Choose another date.")?;
         let (form, zone) = (self.clone(), self.zone);
-        let gets = vec![Self::time_step("End Time", &times, Self::initial(&times, &default))];
-        Ok(Activity::collect("Propose Time", gets, None, move |_ctx: &Context, values: &[Value]| {
+        let items = vec![Self::time_step("End Time", &times, Self::initial(&times, &default))];
+        Ok(Activity::form(vec![("Propose Time".into(), items)], "Continue", move |_, values| {
             let end = end_day.and_time(Self::pick(&times, &values[0])?);
             form.finish(Timing::Timed { start, end, time_zone: zone })
         }))
@@ -504,18 +504,18 @@ impl ProposalForm {
 
     /// A single-choice page of full dates. The renderer doesn't show a choice step's label, so
     /// the first row and the initial row (which the page scrolls to) name the step.
-    fn date_step(label: &str, dates: &[NaiveDate], initial: usize) -> Get {
+    fn date_step(label: &str, dates: &[NaiveDate], initial: usize) -> Item {
         Self::step(label, dates.iter().map(|date| date.format("%a %-d %b %Y").to_string()), initial)
     }
 
-    fn time_step(label: &str, times: &[NaiveTime], initial: usize) -> Get {
+    fn time_step(label: &str, times: &[NaiveTime], initial: usize) -> Item {
         Self::step(label, times.iter().map(|time| Timing::format_time(*time)), initial)
     }
 
-    fn step(label: &str, texts: impl Iterator<Item = String>, initial: usize) -> Get {
+    fn step(label: &str, texts: impl Iterator<Item = String>, initial: usize) -> Item {
         let options = texts.enumerate()
             .map(|(index, text)| (text, if index == 0 || index == initial { label } else { "" }.into()))
             .collect();
-        Get::Choice { label: label.into(), options, initial }
+        Item::Edit(Get::Choice { label: label.into(), options }, Value::Choice(initial))
     }
 }

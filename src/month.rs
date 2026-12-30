@@ -1,5 +1,5 @@
 use chk::{Action, Activity, Context, Display, ListItem, Outcome};
-use chk::air::{Air, Id, Instance, InstanceSource, Name};
+use chk::air::{Air, Id, Instance, InstanceWatch, Name, WatchInstances};
 use chk::profile::{Profile, PublicProfile};
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
@@ -46,7 +46,7 @@ impl MonthScreen {
             Ok(Outcome::Reveal(Id::hash(&Timing::today())))
         });
         let sources = Some(Self::sources(&ctx.air()));
-        Activity::view(create, Some(today), None, sources, move |ctx: &Context| {
+        Activity::view(create, Some(today), sources, move |ctx: &Context| {
             let air = ctx.air();
             let settings = Settings::open(&air);
             let agenda = Self::agenda(&air, &settings, scope);
@@ -60,7 +60,7 @@ impl MonthScreen {
                 None => "My Calendar".to_string(),
                 Some(owner) => format!("{}'s Calendar", PeopleScreen::person(ctx, &settings, owner).1),
             };
-            (title, months)
+            (title, None, months)
         })
     }
 
@@ -73,11 +73,11 @@ impl MonthScreen {
     }
 
     /// What every Coconut view that shows events or people rebuilds on.
-    pub fn sources(air: &Air) -> Vec<InstanceSource> {
+    pub fn sources(air: &Air) -> Vec<InstanceWatch> {
         vec![
-            (air.instances::<EventRecord>().boxed(), None), (air.instances::<Busy>().boxed(), None),
-            (air.instances::<Settings>().boxed(), None), (air.instances::<Profile>().boxed(), None),
-            (air.instances::<PublicProfile>().boxed(), None),
+            air.instances::<EventRecord>().watch_all(), air.instances::<Busy>().watch_all(),
+            air.instances::<Settings>().watch_all(), air.instances::<Profile>().watch_all(),
+            air.instances::<PublicProfile>().watch_all(),
         ]
     }
 
@@ -157,7 +157,7 @@ impl DayScreen {
                 Ok(Outcome::Open(NewEvent::activity(Some(day))))
             })
         });
-        Activity::view(create, None, None, Some(MonthScreen::sources(&ctx.air())), move |ctx: &Context| {
+        Activity::view(create, None, Some(MonthScreen::sources(&ctx.air())), move |ctx: &Context| {
             let (air, zone) = (ctx.air(), Timing::device_zone());
             let (me, settings) = (air.me(), Settings::open(&air));
             let agenda = MonthScreen::agenda(&air, &settings, scope);
@@ -201,7 +201,7 @@ impl DayScreen {
             let rows = rows.into_iter().map(|(_, row)| row).collect();
             // Deleting or cancelling the day's last event leaves the page open with nothing.
             let list = Display::list(rows, Some("No events on this day.".to_string()));
-            (day.format("%a %-d %b").to_string(), vec![list])
+            (day.format("%a %-d %b").to_string(), None, vec![list])
         })
     }
 

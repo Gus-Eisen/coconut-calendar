@@ -119,7 +119,7 @@ impl EventDetails {
     /// Reads the Additional options page: Location, Info and Link, each trimmed, blank as
     /// `None`. `None` if the Link fails `Event::web_link`, so no invalid link is kept.
     pub fn from_values(values: &[Value]) -> Option<EventDetails> {
-        let [Value::String(location), Value::String(info), Value::String(link)] = values else {
+        let [Value::Text(location), Value::Text(info), Value::Text(link)] = values else {
             unreachable!()
         };
         Some(EventDetails {
@@ -225,7 +225,7 @@ impl Event {
     /// with, so the Date index means the same day it was shown as. `None` if the Date index or
     /// the timing fails its checks (see `Timing::from_start`).
     pub fn from_values(values: &[Value], dates: DateScope, details: &EventDetails) -> Option<Event> {
-        let [Value::String(title), steps @ ..] = values else { unreachable!() };
+        let [Value::Text(title), steps @ ..] = values else { unreachable!() };
         let (day, times) = dates.read(steps)?;
         let timing = Timing::from_start(day, times, Timing::device_zone())?;
         Some(Self::draft(title, timing, details))

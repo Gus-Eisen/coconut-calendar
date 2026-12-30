@@ -24,7 +24,7 @@ impl Recurrence {
     /// always makes an interval of 1 and no until date. Blank or 0 means no end. The validators
     /// have checked every input.
     pub fn from_values(values: &[Value], start: NaiveDate) -> Option<Recurrence> {
-        let [Value::Choice(repeat), Value::String(times)] = values else { unreachable!() };
+        let [Value::Choice(repeat), Value::Text(times)] = values else { unreachable!() };
         let frequency = Repeat::options()[*repeat].frequency(start)?;
         let count = times.trim().parse::<u16>().ok().filter(|count| *count > 0);
         Some(Recurrence { frequency, interval: 1, until: None, count, exceptions: BTreeMap::new() })

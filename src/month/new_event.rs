@@ -29,10 +29,10 @@ impl NewEvent {
         let dates = DateScope::new(day);
         let draft = Rc::new(RefCell::new(EventDetails::default()));
         let title = Get::string("Event title", true, vec![], None);
-        let gets = [Some(title), dates.step()].into_iter().flatten()
-            .chain([TimeList::Start.step()])
-            .collect();
-        Activity::collect("New Event", gets, None, move |_ctx: &Context, first: &[Value]| {
+        let gets = [Some(title), dates.step()].into_iter().flatten().collect();
+        let mut steps = Get::steps("New Event".into(), gets, None);
+        steps.push(("New Event".into(), vec![TimeList::Start.step()]));
+        Activity::form(steps, "Continue", move |_ctx: &Context, first: &[Value]| {
             let (first, draft) = (first.to_vec(), draft.clone());
             let end = TimeList::End(first.last().unwrap().choice()).step();
             let finish = move |_ctx: &Context, last: &[Value]| {
@@ -41,7 +41,7 @@ impl NewEvent {
                     .ok_or_else(|| "Go back and check the dates and times.".to_string())?;
                 Ok(Outcome::Next(Self::review(&event, values, dates, draft.clone())))
             };
-            Ok(Outcome::Next(Activity::collect("New Event", vec![end], None, finish)))
+            Ok(Outcome::Next(Activity::form(vec![("New Event".into(), vec![end])], "Continue", finish)))
         })
     }
 
@@ -79,8 +79,8 @@ impl NewEvent {
         ].into_iter().flatten().collect();
         let table = EventScreen::table("New event", rows, vec![("edit", options)]);
         // A short title, so the header doesn't cut it.
-        Activity::view(Some(save), None, None, None, move |_ctx: &Context| {
-            ("New Event Review".to_string(), vec![table.clone()])
+        Activity::view(Some(save), None, None, move |_ctx: &Context| {
+            ("New Event Review".to_string(), None, vec![table.clone()])
         })
     }
 
@@ -90,15 +90,15 @@ impl NewEvent {
         let shown = draft.clone();
         let items = move |_ctx: &Context| {
             let details = shown.borrow().clone();
-            let value = |value: Option<&str>| Value::String(value.unwrap_or("").to_string());
-            vec![
+            let value = |value: Option<&str>| Value::Text(value.unwrap_or("").to_string());
+            (None, vec![
                 Item::Edit(Get::string("Location", false, vec![], None), value(details.location())),
                 Item::Edit(Get::string("Info", false, vec![], None), value(details.info())),
                 Item::Edit(EventScreen::link(vec![Action::Paste]), value(details.link())),
-            ]
+            ])
         };
         let title = "Additional options";
-        Activity::view_and_edit_then(title, None, None, items, move |_ctx: &Context, values: &[Value]| {
+        Activity::view_and_edit_then(title, None, items, move |_ctx: &Context, values: &[Value]| {
             // chk keeps Save off while Link is invalid, so this is always `Some`.
             *draft.borrow_mut() = EventDetails::from_values(values)
                 .ok_or_else(|| "Check the link.".to_string())?;

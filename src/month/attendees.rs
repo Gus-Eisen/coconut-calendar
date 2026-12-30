@@ -1,4 +1,4 @@
-use chk::{Action, ActionFn, Activity, Context, Display, Get, Outcome, Value};
+use chk::{Action, Activity, Context, Display, Get, Outcome, Value};
 use chk::air::{Air, Instance, Name};
 use chk::profile::Profile;
 use chrono::NaiveDate;
@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::{Attendee, Event, EventMessage, EventRecord, Response, Role, Settings};
 
+use super::detail::ActionFn;
 use super::{EventScreen, MonthScreen, PeopleScreen};
 
 /// An event's role list, and the flows that invite and remove people. Only a role that allows
@@ -27,12 +28,12 @@ impl AttendeesScreen {
         let invite = manage.then(|| {
             Action::run("Invite people", move |ctx: &Context| Self::open(ctx, &inviting, date))
         });
-        Activity::view(invite, None, None, Some(MonthScreen::sources(&air)), move |ctx: &Context| {
+        Activity::view(invite, None, Some(MonthScreen::sources(&air)), move |ctx: &Context| {
             let (event, replaced) = {
                 let state = record.pending();
                 (state.event().cloned(), state.replaced())
             };
-            let gone = |message: &str| ("Attendees".to_string(), vec![Display::text(message)]);
+            let gone = |message: &str| ("Attendees".to_string(), None, vec![Display::text(message)]);
             if replaced { return gone("This event was cancelled."); }
             let Some(event) = event else { return gone("This event was deleted.") };
             let (me, settings) = (ctx.air().me(), Settings::open(&ctx.air()));
@@ -74,7 +75,7 @@ impl AttendeesScreen {
             }).collect();
             let mut displays = vec![Display::list(rows, None)];
             if manage { displays.push(Display::text("Tap someone to remove them.")); }
-            ("Attendees".to_string(), displays)
+            ("Attendees".to_string(), None, displays)
         })
     }
 
