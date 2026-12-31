@@ -22,7 +22,7 @@ air_live    https://github.com/EllaCouch20/air_live.git   master          1952ab
 air_server  https://github.com/ramp-stack/air_server.git  stack-refactor  19672f607c3788d868947fb929edba1d199f65a1
 chk         https://github.com/ramp-stack/chk.git         master          dfb8b507f26e7a90e364f1f018eca435cbfd04d4
 maverick_os https://github.com/ramp-stack/maverick_os.git stack-refactor  3bd76ef4386492ac73dee8864e2f4eaac3c2eb08
-moderation  https://github.com/ramp-stack/moderation.git  master          a5c037703d42ad6f26d865854a20ab8447c235ce
+moderation  https://github.com/ramp-stack/moderation.git  master          d8130c46dc5c11552faba166750f101de3a2ed77
 pelican-chk https://github.com/ramp-stack/pelican-chk.git master          009b628af241e66b7ba8aa2936502cd83fd7b82c
 pelican_ui  https://github.com/ramp-stack/pelican_ui.git  master          b8c36213d812ca3acfd498efe2284786b93fb32a
 prism       https://github.com/ramp-stack/prism.git       stack-refactor  1b328f22377f94da096abb3bdbc088745b67e155
