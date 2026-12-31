@@ -24,10 +24,10 @@ chk         https://github.com/ramp-stack/chk.git         master          dfb8b5
 maverick_os https://github.com/ramp-stack/maverick_os.git stack-refactor  3bd76ef4386492ac73dee8864e2f4eaac3c2eb08
 moderation  https://github.com/ramp-stack/moderation.git  master          a5c037703d42ad6f26d865854a20ab8447c235ce
 pelican-chk https://github.com/ramp-stack/pelican-chk.git master          009b628af241e66b7ba8aa2936502cd83fd7b82c
-pelican_ui  https://github.com/ramp-stack/pelican_ui.git  master          1cbff9be96283b8e3d21a30e10122a7d24e32292
+pelican_ui  https://github.com/ramp-stack/pelican_ui.git  master          b8c36213d812ca3acfd498efe2284786b93fb32a
 prism       https://github.com/ramp-stack/prism.git       stack-refactor  1b328f22377f94da096abb3bdbc088745b67e155
 ptsd        https://github.com/ramp-stack/ptsd.git        master          c57da7ade2a508c5a67ed92ad38f2e32d18db539
-ramp        https://github.com/ramp-stack/ramp.git        stack-refactor  01c194a64b3c025e40888dca0dd96b6247528439
+ramp        https://github.com/ramp-stack/ramp.git        stack-refactor  547b905d60eddb746a3aa0b3ea6e2745565c0f06
 wgpu_prism  https://github.com/ramp-stack/wgpu_prism.git  stack-refactor  58cb847d063b35d3ad5591dd94f5a9e2bea65bd1
 '
 # ../winit is the published ramp-winit 0.30.15 plus the iOS workaround in its patch.
